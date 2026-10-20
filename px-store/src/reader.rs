@@ -166,6 +166,8 @@ pub struct Filter {
     pub in_scope_only: bool,
     /// サイトマップで選んだホスト・パス配下だけ
     pub site: Option<SiteFilter>,
+    /// この ID の通信だけ（サイトマップの画面ツリーで選んだ画面）
+    pub ids: Option<Vec<i64>>,
 }
 
 /// サイトマップのノード（ホスト、またはその下のパス）。
@@ -193,6 +195,7 @@ impl Default for Filter {
             content: ContentQuery::default(),
             in_scope_only: false,
             site: None,
+            ids: None,
         }
     }
 }
@@ -296,6 +299,11 @@ impl Filter {
                 sql.push_str(&format!(" AND (target = {exact} OR substr(target, 1, {n}) IN ({dir}, {query}))"));
             }
         }
+        if let Some(ids) = &self.ids {
+            let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+            let parts: &[String] = if ids.is_empty() { &[] } else { &[format!("id IN ({})", ids.join(","))] };
+            push_any(&mut sql, parts);
+        }
         (sql, params)
     }
 }
@@ -323,6 +331,21 @@ pub struct Scan {
 
 /// サイトマップ用の 1 行: (id, scheme, host, port, target)
 pub type SiteRow = (i64, String, String, u16, String);
+
+/// サイトマップの画面ツリー用の 1 行（HTML と XHR の通信）。
+#[derive(Debug, Clone)]
+pub struct PageRow {
+    pub id: i64,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub method: String,
+    pub target: String,
+    pub status: Option<u16>,
+    pub kind: FlowKind,
+    pub req_head: Vec<u8>,
+    pub res_head: Option<Vec<u8>>,
+}
 
 /// UI 用の読み取り専用接続。WAL なので writer と並行して読める。
 pub struct Reader {
@@ -550,6 +573,39 @@ impl Reader {
             .conn
             .prepare_cached(&sql)?
             .query_map([after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// サイトマップの画面ツリー用: `after` より大きい ID の HTML / XHR の通信（古い順）。
+    /// ブラウザの操作を表すものだけにするため、プロキシとダミーサーバが応答したものに限る。
+    pub fn page_rows_after(&self, after: i64, in_scope_only: bool) -> Result<Vec<PageRow>> {
+        let scope = if in_scope_only { format!(" AND {SCOPE_FN}(host, target)") } else { String::new() };
+        let sql = format!(
+            "SELECT id, scheme, host, port, method, target, status, kind, req_head, res_head FROM flows
+             WHERE id > ?1 AND source IN ({}, {}) AND kind IN ({}, {}){scope} ORDER BY id",
+            FlowSource::Proxy as u8,
+            FlowSource::Mock as u8,
+            FlowKind::Html as u8,
+            FlowKind::Xhr as u8
+        );
+        let rows = self
+            .conn
+            .prepare_cached(&sql)?
+            .query_map([after], |r| {
+                Ok(PageRow {
+                    id: r.get(0)?,
+                    scheme: r.get(1)?,
+                    host: r.get(2)?,
+                    port: r.get(3)?,
+                    method: r.get(4)?,
+                    target: r.get(5)?,
+                    status: r.get(6)?,
+                    kind: FlowKind::from_i64(r.get(7)?),
+                    req_head: r.get(8)?,
+                    res_head: r.get(9)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

@@ -11,6 +11,7 @@ mod prefs;
 mod project;
 mod repeater_tab;
 mod rows;
+mod screen_map;
 mod settings_tab;
 mod sitemap_tab;
 mod split;

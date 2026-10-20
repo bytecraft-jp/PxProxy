@@ -5,6 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use px_store::{Filter, FlowSource, Highlight, NewFlow, Project, SiteFilter, WsMessage};
 
+use super::sitemap_tab::SiteView;
 use super::{PxApp, Tab};
 
 fn flow(host: &str, target: &str, status: u16, res_head: &str, res_body: &[u8]) -> NewFlow {
@@ -132,6 +133,15 @@ fn every_tab_renders_recorded_traffic() {
     assert!(has_label(&h, "https://example.com  (2)"));
     h.state_mut().site_map.selected =
         Some(SiteFilter { scheme: "https".into(), host: "example.com".into(), port: 443, path: "/a".into() });
+    h.run_steps(3);
+    assert_eq!(h.state().history.ids, [1, 2]);
+    // 「画面」に切り替えると HTML の画面のツリーになり、パスのノードの絞り込みは外れる
+    h.get_by_label("画面").click();
+    h.run_steps(3);
+    assert_eq!(h.state().site_map.view, SiteView::Screen);
+    assert!(has_label(&h, "GET /a/b"), "HTML の画面");
+    assert_eq!(h.state().history.ids.len(), 5);
+    h.get_by_label("パス").click();
     h.run_steps(3);
     assert_eq!(h.state().history.ids, [1, 2]);
     // History に戻るとノードの絞り込みは外れる

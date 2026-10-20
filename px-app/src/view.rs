@@ -268,7 +268,7 @@ pub(crate) const RAW_TEXT_ELEMENTS: &[&str] = &["script", "style", "textarea", "
 const INLINE_TEXT_MAX: usize = 120;
 
 #[derive(Clone, Copy)]
-enum MarkupToken<'a> {
+pub(crate) enum MarkupToken<'a> {
     Text(&'a str),
     /// コメント・DOCTYPE・処理命令・CDATA
     Other(&'a str),
@@ -333,7 +333,7 @@ pub(crate) fn pretty_markup(src: &str, html: bool) -> Option<String> {
     Some(out)
 }
 
-fn tokenize_markup(src: &str, html: bool) -> Vec<MarkupToken<'_>> {
+pub(crate) fn tokenize_markup(src: &str, html: bool) -> Vec<MarkupToken<'_>> {
     let mut tokens = Vec::new();
     let mut text_start = 0;
     let mut i = 0;

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use px_store::{Filter, FlowSource};
 
 use super::detail::Detail;
+use super::sitemap_tab::SiteView;
 use super::{PxApp, Tab};
 use crate::view;
 
@@ -28,7 +29,10 @@ impl PxApp {
     fn effective_filter(&self) -> Filter {
         let mut f = self.history.filter.clone();
         if self.tab == Tab::SiteMap {
-            f.site = self.site_map.selected.clone();
+            match self.site_map.view {
+                SiteView::Path => f.site = self.site_map.selected.clone(),
+                SiteView::Screen => f.ids = self.site_map.screens.selected_ids(),
+            }
         }
         f
     }

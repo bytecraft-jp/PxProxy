@@ -1,5 +1,6 @@
 //! サイトマップ: 記録した通信をホスト → パスのツリーで表示する。
 //! ノードを選ぶと、その配下の通信だけを一覧（History と同じ表）に出す。
+//! 「画面」に切り替えると、HTML の画面ごとに、その画面から出た遷移を並べる（`screen_map`）。
 
 use std::collections::BTreeMap;
 
@@ -8,6 +9,7 @@ use egui::collapsing_header::CollapsingState;
 use px_store::{Reader, SiteFilter};
 
 use super::PxApp;
+use super::screen_map::{self, ScreenKey, ScreenMap};
 
 /// ツリーの 1 ノード（パスの 1 区切り）。`count` は配下の通信の数。
 #[derive(Default)]
@@ -35,13 +37,18 @@ struct HostKey {
 
 impl HostKey {
     fn origin(&self) -> String {
-        let default_port = if self.scheme == "https" { 443 } else { 80 };
-        if self.port == default_port {
-            format!("{}://{}", self.scheme, self.host)
-        } else {
-            format!("{}://{}:{}", self.scheme, self.host, self.port)
-        }
+        screen_map::origin(&self.scheme, &self.host, self.port)
     }
+}
+
+/// ツリーの種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum SiteView {
+    /// ホスト → パス
+    #[default]
+    Path,
+    /// HTML の画面の遷移
+    Screen,
 }
 
 #[derive(Default)]
@@ -52,6 +59,9 @@ pub(super) struct SiteMap {
     pub(super) in_scope_only: bool,
     /// 選んだノード。None なら全体
     pub(super) selected: Option<SiteFilter>,
+    pub(super) view: SiteView,
+    /// 画面のツリー。「画面」を表示しているときだけ読み込む
+    pub(super) screens: ScreenMap,
 }
 
 impl SiteMap {
@@ -59,6 +69,7 @@ impl SiteMap {
     pub(super) fn reset(&mut self) {
         self.hosts.clear();
         self.last_id = 0;
+        self.screens.reset();
     }
 
     /// 新しく記録された通信をツリーに足す。
@@ -69,6 +80,9 @@ impl SiteMap {
             let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
             self.hosts.entry(HostKey { host, scheme, port }).or_default().add(&segments);
         }
+        if self.view == SiteView::Screen {
+            self.screens.update(reader, self.in_scope_only)?;
+        }
         Ok(())
     }
 }
@@ -76,6 +90,7 @@ impl SiteMap {
 /// ツリーで起きた操作。
 enum Action {
     Select(Option<SiteFilter>),
+    SelectScreen(Option<ScreenKey>),
     Scope { host: String, exclude: bool },
 }
 
@@ -83,8 +98,14 @@ impl PxApp {
     pub(super) fn site_map_tree(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
         let mut rebuild = false;
+        let mut switched = false;
         ui.horizontal(|ui| {
             ui.strong("サイトマップ");
+            switched |= ui.selectable_value(&mut self.site_map.view, SiteView::Path, "パス").changed();
+            switched |= ui
+                .selectable_value(&mut self.site_map.view, SiteView::Screen, "画面")
+                .on_hover_text("HTML の画面を並べ、それぞれの画面から出た遷移を表示します（遷移元は Referer で決めます）")
+                .changed();
             rebuild = ui
                 .toggle_value(&mut self.site_map.in_scope_only, "診断対象のみ")
                 .on_hover_text("「診断対象 / ルール」タブで設定したホスト・パスだけでツリーを作ります")
@@ -94,6 +115,20 @@ impl PxApp {
         let sm = &self.site_map;
         let scope = &self.settings.scope;
         egui::ScrollArea::both().id_salt("site_map").auto_shrink(false).show(ui, |ui| {
+            if sm.view == SiteView::Screen {
+                if ui.selectable_label(sm.screens.selected.is_none(), RichText::new("（すべての通信）").weak()).clicked() {
+                    action = Some(Action::SelectScreen(None));
+                }
+                if sm.screens.is_empty() {
+                    ui.label(RichText::new("まだ HTML の画面の記録がありません").weak());
+                }
+                let mut select = None;
+                sm.screens.tree(ui, &mut select);
+                if let Some(key) = select {
+                    action = Some(Action::SelectScreen(key));
+                }
+                return;
+            }
             if ui.selectable_label(sm.selected.is_none(), RichText::new("（すべての通信）").weak()).clicked() {
                 action = Some(Action::Select(None));
             }
@@ -120,11 +155,18 @@ impl PxApp {
         });
         if rebuild {
             self.site_map.reset();
+        }
+        if rebuild || switched {
+            // 画面のツリーは「画面」を表示したときに読み込む
             self.dirty.store(true, std::sync::atomic::Ordering::Release);
         }
         match action {
             Some(Action::Select(site)) => {
                 self.site_map.selected = site;
+                self.history.follow = true;
+            }
+            Some(Action::SelectScreen(key)) => {
+                self.site_map.screens.selected = key;
                 self.history.follow = true;
             }
             Some(Action::Scope { host, exclude }) => self.add_scope_host(&host, exclude),

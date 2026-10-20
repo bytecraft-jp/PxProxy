@@ -32,7 +32,7 @@ pub use model::{
 pub use passive::Severity;
 pub use project::{Manifest, Progress, Project};
 pub use reader::{
-    ALL_COLORS, ALL_KINDS, ALL_METHODS, ALL_STATUS, ContentQuery, Filter, MethodClass, NO_COLOR, Reader, Scan,
-    SearchIn, SiteFilter, SiteRow, StatusClass,
+    ALL_COLORS, ALL_KINDS, ALL_METHODS, ALL_STATUS, ContentQuery, Filter, MethodClass, NO_COLOR, PageRow, Reader,
+    Scan, SearchIn, SiteFilter, SiteRow, StatusClass,
 };
 pub use writer::{CommitHook, FlowSink};
