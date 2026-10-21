@@ -6,6 +6,7 @@ use egui::{Align, Color32, Layout, RichText};
 use egui_extras::{Column, TableBuilder};
 use px_store::{Filter, FlowSource, FlowSummary, Highlight};
 
+use super::export::{self, CopyAs};
 use super::filter_bar::FilterForm;
 use super::rows::{self, DeleteRequest, RowAction};
 use super::style::{RED, highlight_color, severity_color, status_color, yellow};
@@ -110,7 +111,10 @@ impl PxApp {
         let mut scope_add: Option<(String, bool)> = None;
         let mut passthrough_add: Option<String> = None;
         let mut to_repeater = None;
+        let mut to_intruder = None;
         let mut to_comparer = None;
+        let mut to_copy: Option<(i64, CopyAs)> = None;
+        let mut to_har: Option<Vec<i64>> = None;
         // (id, 確定したメモ)。None は取り消し
         let mut note_done: Option<Option<(i64, String)>> = None;
         let mut note_start = None;
@@ -127,7 +131,7 @@ impl PxApp {
                     match title {
                         "時刻" => r.on_hover_text("リクエストを受け取った時刻（ローカル時刻）"),
                         "備考" => r.on_hover_text(
-                            "エラー・Intercept での編集・Repeater から送った通信・TLS パススルー・WebSocket・Body の切り詰め・パッシブチェックの検出を表示します",
+                            "エラー・Intercept での編集・Repeater / Intruder から送った通信・TLS パススルー・ダミーサーバが応答した通信・HAR から取り込んだ通信・WebSocket・Body の切り詰め・パッシブチェックの検出を表示します",
                         ),
                         "メモ" => r.on_hover_text("セルをダブルクリック（または右クリック →「メモを編集」）で入力します"),
                         _ => r,
@@ -155,13 +159,7 @@ impl PxApp {
                     });
                     row.col(|ui| {
                         tint_cell(ui, tint);
-                        let default_port = if s.scheme == "https" { 443 } else { 80 };
-                        let host = if s.port == default_port {
-                            format!("{}://{}", s.scheme, s.host)
-                        } else {
-                            format!("{}://{}:{}", s.scheme, s.host, s.port)
-                        };
-                        ui.add(egui::Label::new(host).truncate());
+                        ui.add(egui::Label::new(px_store::codec::origin(&s.scheme, &s.host, s.port)).truncate());
                     });
                     row.col(|ui| {
                         tint_cell(ui, tint);
@@ -222,11 +220,17 @@ impl PxApp {
                             FlowSource::Repeater => {
                                 ui.label(RichText::new("Repeater").weak());
                             }
+                            FlowSource::Intruder => {
+                                ui.label(RichText::new("Intruder").weak());
+                            }
                             FlowSource::Tunnel => {
                                 ui.label(RichText::new("TLS パススルー").weak());
                             }
                             FlowSource::Mock => {
                                 ui.label(RichText::new("ダミーサーバ").weak());
+                            }
+                            FlowSource::Import => {
+                                ui.label(RichText::new("HAR").weak()).on_hover_text("HAR から取り込んだ通信");
                             }
                             _ => {}
                         }
@@ -273,14 +277,24 @@ impl PxApp {
                         if ui.button("Repeater に送る (Ctrl+R)").clicked() {
                             to_repeater = Some(id);
                         }
+                        if ui.button("Intruder に送る").clicked() {
+                            to_intruder = Some(id);
+                        }
                         if ui.button("Comparer に送る").on_hover_text("2 件送ると差分を表示します").clicked() {
                             to_comparer = Some(id);
                         }
+                        let mut copy = None;
+                        export::copy_menu(ui, &mut copy);
+                        to_copy = copy.map(|c| (id, c)).or(to_copy);
                         if ui.button("メモを編集").clicked() {
                             note_start = Some(id);
                         }
                         ui.separator();
-                        let targets = if picked.contains(&id) { picked.iter().copied().collect() } else { vec![id] };
+                        let targets: Vec<i64> = if picked.contains(&id) { picked.iter().copied().collect() } else { vec![id] };
+                        let what = if targets.len() == 1 { "この通信".to_string() } else { format!("選択した {} 件", targets.len()) };
+                        if ui.button(format!("HAR に保存…（{what}）")).clicked() {
+                            to_har = Some(targets.clone());
+                        }
                         rows::row_menu(ui, &targets, shown, &mut row_action);
                         ui.separator();
                         ui.label(RichText::new(&s.host).strong());
@@ -317,8 +331,17 @@ impl PxApp {
         if let Some(id) = to_repeater {
             self.send_to_repeater(id);
         }
+        if let Some(id) = to_intruder {
+            self.send_to_intruder(id);
+        }
         if let Some(id) = to_comparer {
             self.send_to_comparer(id);
+        }
+        if let Some((id, what)) = to_copy {
+            self.copy_request(id, what);
+        }
+        if let Some(ids) = to_har {
+            self.menu_export_har(ids);
         }
         if let Some(done) = note_done {
             self.history.note_edit = None;

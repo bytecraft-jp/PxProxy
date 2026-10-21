@@ -15,7 +15,7 @@ const CONTENT_BATCH: usize = 256;
 
 use crate::classify::FlowKind;
 use crate::decode::{decode_content, header};
-use crate::model::{Finding, FindingGroup, FlowDetail, FlowSource, FlowSummary, Highlight, WsMessage};
+use crate::model::{Finding, FindingGroup, FlowDetail, FlowSource, FlowSummary, Highlight, Timing, WsMessage};
 use crate::passive::Severity;
 use crate::{Result, StoreError, body, schema};
 
@@ -347,6 +347,21 @@ pub struct PageRow {
     pub res_head: Option<Vec<u8>>,
 }
 
+/// エンドポイント集計用の 1 行（TLS パススルーは含めない）。
+#[derive(Debug, Clone)]
+pub struct EndpointRow {
+    pub id: i64,
+    pub source: FlowSource,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub method: String,
+    pub target: String,
+    pub status: Option<u16>,
+    pub duration_us: i64,
+    pub res_body_len: i64,
+}
+
 /// UI 用の読み取り専用接続。WAL なので writer と並行して読める。
 pub struct Reader {
     conn: Connection,
@@ -534,14 +549,28 @@ impl Reader {
             return Ok(None);
         };
         type Blob = Option<Vec<u8>>;
-        let row: (Vec<u8>, Blob, Blob, Blob, Blob, Blob, Blob, Blob) = self
+        type Row = (Vec<u8>, Blob, Blob, Blob, Blob, Blob, Blob, Blob);
+        let (row, timing): (Row, Option<Timing>) = self
             .conn
             .prepare_cached(
-                "SELECT req_head, req_body, res_head, res_body, orig_req_head, orig_req_body, orig_res_head, orig_res_body
+                "SELECT req_head, req_body, res_head, res_body, orig_req_head, orig_req_body, orig_res_head, orig_res_body,
+                        t_blocked, t_dns, t_connect, t_tls, t_send, t_wait, t_receive
                  FROM flows WHERE id = ?1",
             )?
             .query_row([id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                let timing = match r.get::<_, Option<i64>>(8)? {
+                    Some(blocked_us) => Some(Timing {
+                        blocked_us,
+                        dns_us: r.get(9)?,
+                        connect_us: r.get(10)?,
+                        tls_us: r.get(11)?,
+                        send_us: r.get::<_, Option<i64>>(12)?.unwrap_or(0),
+                        wait_us: r.get::<_, Option<i64>>(13)?.unwrap_or(0),
+                        receive_us: r.get::<_, Option<i64>>(14)?.unwrap_or(0),
+                    }),
+                    None => None,
+                };
+                Ok(((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?), timing))
             })?;
         let (req_head, req_hash, res_head, res_hash, oq_head, oq_hash, os_head, os_hash) = row;
         let orig = |head: Blob, hash: Blob| -> Result<Option<(Vec<u8>, Vec<u8>)>> {
@@ -558,6 +587,7 @@ impl Reader {
             res_body: body::get(&self.conn, &self.bodies_dir, res_hash)?,
             orig_request: orig(oq_head, oq_hash)?,
             orig_response: orig(os_head, os_hash)?,
+            timing,
         }))
     }
 
@@ -578,14 +608,15 @@ impl Reader {
     }
 
     /// サイトマップの画面ツリー用: `after` より大きい ID の HTML / XHR の通信（古い順）。
-    /// ブラウザの操作を表すものだけにするため、プロキシとダミーサーバが応答したものに限る。
+    /// ブラウザの操作を表すものだけにするため、プロキシとダミーサーバが応答したもの・HAR から取り込んだものに限る。
     pub fn page_rows_after(&self, after: i64, in_scope_only: bool) -> Result<Vec<PageRow>> {
         let scope = if in_scope_only { format!(" AND {SCOPE_FN}(host, target)") } else { String::new() };
         let sql = format!(
             "SELECT id, scheme, host, port, method, target, status, kind, req_head, res_head FROM flows
-             WHERE id > ?1 AND source IN ({}, {}) AND kind IN ({}, {}){scope} ORDER BY id",
+             WHERE id > ?1 AND source IN ({}, {}, {}) AND kind IN ({}, {}){scope} ORDER BY id",
             FlowSource::Proxy as u8,
             FlowSource::Mock as u8,
+            FlowSource::Import as u8,
             FlowKind::Html as u8,
             FlowKind::Xhr as u8
         );
@@ -604,6 +635,36 @@ impl Reader {
                     kind: FlowKind::from_i64(r.get(7)?),
                     req_head: r.get(8)?,
                     res_head: r.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// エンドポイント集計用: `after` より大きい ID の通信（古い順、TLS パススルーを除く）。
+    /// `in_scope_only` なら診断対象のものだけ。
+    pub fn endpoint_rows_after(&self, after: i64, in_scope_only: bool) -> Result<Vec<EndpointRow>> {
+        let scope = if in_scope_only { format!(" AND {SCOPE_FN}(host, target)") } else { String::new() };
+        let sql = format!(
+            "SELECT id, source, scheme, host, port, method, target, status, duration_us, res_body_len FROM flows
+             WHERE id > ?1 AND source != {}{scope} ORDER BY id",
+            FlowSource::Tunnel as u8
+        );
+        let rows = self
+            .conn
+            .prepare_cached(&sql)?
+            .query_map([after], |r| {
+                Ok(EndpointRow {
+                    id: r.get(0)?,
+                    source: FlowSource::from_i64(r.get(1)?),
+                    scheme: r.get(2)?,
+                    host: r.get(3)?,
+                    port: r.get(4)?,
+                    method: r.get(5)?,
+                    target: r.get(6)?,
+                    status: r.get(7)?,
+                    duration_us: r.get(8)?,
+                    res_body_len: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

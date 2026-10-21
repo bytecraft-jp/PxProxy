@@ -1,9 +1,12 @@
 mod comparer_tab;
 mod detail;
+mod endpoints_tab;
+mod export;
 mod filter_bar;
 mod findings_tab;
 mod history_tab;
 mod intercept_tab;
+mod intruder_tab;
 mod layout;
 mod list;
 mod mock_tab;
@@ -33,9 +36,11 @@ use px_store::{Project, Reader};
 
 use comparer_tab::Comparer;
 use detail::{CodecWindow, Detail, Search, Selection, ViewMode};
+use endpoints_tab::Endpoints;
 use findings_tab::Findings;
 use history_tab::HistoryState;
 use intercept_tab::InterceptState;
+use intruder_tab::Intruder;
 use params_panel::ParamsPanel;
 use prefs::UiPrefs;
 use project::{NewProjectForm, load_recent};
@@ -51,8 +56,10 @@ enum Tab {
     History,
     SiteMap,
     Repeater,
+    Intruder,
     Comparer,
     Findings,
+    Endpoints,
     Settings,
     Mock,
 }
@@ -65,7 +72,7 @@ impl Tab {
 
     /// 詳細ペインを出すタブ
     fn has_detail(self) -> bool {
-        matches!(self, Self::History | Self::SiteMap | Self::Findings)
+        matches!(self, Self::History | Self::SiteMap | Self::Findings | Self::Endpoints)
     }
 }
 
@@ -105,8 +112,10 @@ pub struct PxApp {
     /// Intercept の停止中キューと編集中の内容
     intercept: InterceptState,
     repeater: Repeater,
+    intruder: Intruder,
     site_map: SiteMap,
     findings: Findings,
+    endpoints: Endpoints,
     comparer: Comparer,
     /// テーマ・文字の大きさ
     prefs: UiPrefs,
@@ -148,8 +157,10 @@ impl PxApp {
             settings_error: None,
             intercept: InterceptState::default(),
             repeater: Repeater::default(),
+            intruder: Intruder::default(),
             site_map: SiteMap::default(),
             findings: Findings::default(),
+            endpoints: Endpoints::default(),
             comparer: Comparer::default(),
             prefs,
             status: "案件を作成するか、既存の案件を開いてください".into(),
@@ -213,9 +224,13 @@ impl eframe::App for PxApp {
         self.refresh_held();
         self.poll_task();
         self.poll_repeater();
+        self.poll_intruder();
         self.handle_keys(&ctx);
         if self.tab == Tab::Findings {
             self.refresh_findings(&ctx);
+        }
+        if self.tab == Tab::Endpoints {
+            self.refresh_endpoints(&ctx);
         }
         if self.tab.has_detail()
             && self.new_project.is_none()
@@ -265,12 +280,19 @@ impl eframe::App for PxApp {
                 }
                 _ => {}
             }
-            if self.tab.has_detail() {
+            if self.tab.has_detail() || self.tab == Tab::Intruder && self.intruder.show_results() {
                 egui::Panel::bottom("detail")
                     .resizable(true)
                     .default_size(360.0)
                     .min_size(120.0)
                     .show(ui, |ui| self.detail_pane(ui));
+            }
+            if self.tab == Tab::Endpoints {
+                egui::Panel::bottom("endpoint_flows")
+                    .resizable(true)
+                    .default_size(220.0)
+                    .min_size(80.0)
+                    .show(ui, |ui| self.endpoint_flows(ui));
             }
             match self.tab {
                 Tab::History | Tab::SiteMap => {
@@ -285,6 +307,9 @@ impl eframe::App for PxApp {
                 Tab::Findings => {
                     egui::CentralPanel::default_margins().show(ui, |ui| self.findings_items(ui));
                 }
+                Tab::Endpoints => {
+                    egui::CentralPanel::default_margins().show(ui, |ui| self.endpoints_table(ui));
+                }
                 Tab::Comparer => {
                     egui::CentralPanel::default_margins().show(ui, |ui| self.comparer_tab(ui));
                 }
@@ -293,6 +318,9 @@ impl eframe::App for PxApp {
                 }
                 Tab::Repeater => {
                     egui::CentralPanel::default_margins().show(ui, |ui| self.repeater_tab(ui));
+                }
+                Tab::Intruder => {
+                    egui::CentralPanel::default_margins().show(ui, |ui| self.intruder_tab(ui));
                 }
                 Tab::Settings => {
                     egui::CentralPanel::default_margins().show(ui, |ui| self.settings_tab(ui));

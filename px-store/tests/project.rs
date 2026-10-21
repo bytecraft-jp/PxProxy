@@ -1,4 +1,4 @@
-use px_store::{ALL_KINDS, ALL_STATUS, Filter, FlowKind, FlowSource, INLINE_THRESHOLD, NewFlow, Project, StatusClass};
+use px_store::{ALL_KINDS, ALL_STATUS, Filter, FlowKind, FlowSource, INLINE_THRESHOLD, NewFlow, Project, StatusClass, Timing};
 
 fn flow(host: &str, body: Vec<u8>) -> NewFlow {
     NewFlow {
@@ -20,6 +20,7 @@ fn flow(host: &str, body: Vec<u8>) -> NewFlow {
         orig_response: None,
         req_body_total: None,
         res_body_total: None,
+        timing: None,
     }
 }
 
@@ -33,6 +34,7 @@ fn write_read_export_import() {
     let project = Project::create(&dir, None).unwrap();
     let sink = project.sink();
     sink.submit(flow("example.com", small.clone()));
+    std::fs::write(project.intruder_path(), r#"{"config":{"kind":"Sniper"},"results":[]}"#).unwrap();
     sink.submit(flow("example.org", large.clone()));
     sink.submit(flow("example.org", large.clone())); // 重複排除される
     drop(sink);
@@ -69,6 +71,7 @@ fn write_read_export_import() {
     project.close();
 
     let imported = Project::import_zip(&zip, tmp.path().join("b.pxproj"), None).unwrap();
+    assert_eq!(std::fs::read_to_string(imported.intruder_path()).unwrap(), r#"{"config":{"kind":"Sniper"},"results":[]}"#);
     let r = imported.reader().unwrap();
     assert_eq!(r.count().unwrap(), 3);
     assert_eq!(r.detail(ids[2]).unwrap().unwrap().res_body, large);
@@ -412,4 +415,86 @@ fn passive_findings_are_recorded_and_rescanned() {
         }
     }
     panic!("再スキャンが終わりません: {:?}", reader.passive_progress().unwrap());
+}
+
+#[test]
+fn har_round_trip_keeps_messages_timing_and_notes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("h.pxproj");
+    let project = Project::create(&dir, None).unwrap();
+    let sink = project.sink();
+    let mut gz = flow("api.example.com", Vec::new());
+    gz.method = "POST".into();
+    gz.target = "/v1/x?q=1".into();
+    gz.req_head = b"POST /v1/x?q=1 HTTP/1.1\r\nHost: api.example.com\r\nCookie: s=1\r\n\r\n".to_vec();
+    gz.req_body = b"a=1".to_vec();
+    {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(br#"{"ok":true}"#).unwrap();
+        gz.res_body = enc.finish().unwrap();
+    }
+    gz.res_head = Some(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\r\n".to_vec());
+    gz.status = Some(201);
+    gz.started_at_us = 1_792_544_523_456_000;
+    gz.duration_us = 9_000;
+    gz.timing = Some(Timing { blocked_us: 1000, dns_us: Some(2000), connect_us: Some(1000), tls_us: Some(1000), send_us: 0, wait_us: 3000, receive_us: 1000 });
+    let id = sink.submit(gz);
+    sink.set_note(id, "メモ");
+    let mut tunnel = flow("pinned.example.com", Vec::new());
+    tunnel.source = FlowSource::Tunnel;
+    sink.submit(tunnel);
+    let mut binary = flow("cdn.example.com", vec![0, 159, 146, 150]);
+    binary.res_head = Some(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n".to_vec());
+    binary.started_at_us = 1_792_544_524_000_000;
+    sink.submit(binary);
+    drop(sink);
+    let reader = project.reader().unwrap();
+    wait_for(&reader, 3);
+    let d = reader.detail(id).unwrap().unwrap();
+    assert_eq!(d.timing, Some(Timing { blocked_us: 1000, dns_us: Some(2000), connect_us: Some(1000), tls_us: Some(1000), send_us: 0, wait_us: 3000, receive_us: 1000 }));
+    let ids = reader.ids_after(0, &Filter::default()).unwrap();
+    project.close();
+
+    let har = tmp.path().join("h.har");
+    assert_eq!(Project::export_har(&dir, &ids, &har, &mut |_, _| true).unwrap(), 2, "TLS パススルーは書かない");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&har).unwrap()).unwrap();
+    let e = &v["log"]["entries"][0];
+    assert_eq!(e["request"]["url"], "https://api.example.com/v1/x?q=1");
+    assert_eq!(e["response"]["content"]["text"], r#"{"ok":true}"#, "展開して書く");
+    assert_eq!(e["comment"], "メモ");
+    assert_eq!(e["timings"]["connect"], 2.0, "connect は ssl を含む");
+    assert_eq!(v["log"]["entries"][1]["response"]["content"]["encoding"], "base64");
+
+    // 別の案件に取り込む
+    let other = Project::create(tmp.path().join("i.pxproj"), None).unwrap();
+    assert_eq!(Project::import_har(&har, &other.sink(), &mut |_, _| true).unwrap(), 2);
+    let reader = other.reader().unwrap();
+    wait_for(&reader, 2);
+    let ids = reader.ids_after(0, &Filter::default()).unwrap();
+    let a = reader.detail(ids[0]).unwrap().unwrap();
+    assert_eq!(a.summary.source, FlowSource::Import);
+    assert_eq!((a.summary.method.as_str(), a.summary.target.as_str(), a.summary.status), ("POST", "/v1/x?q=1", Some(201)));
+    assert_eq!(a.summary.started_at_us, 1_792_544_523_456_000);
+    assert_eq!(a.summary.note.as_deref(), Some("メモ"));
+    assert_eq!(a.req_body, b"a=1");
+    assert_eq!(a.res_body, br#"{"ok":true}"#);
+    assert!(!String::from_utf8_lossy(a.res_head.as_deref().unwrap()).contains("Content-Encoding"), "展開済みなので外す");
+    assert_eq!(a.timing, d.timing);
+    let b = reader.detail(ids[1]).unwrap().unwrap();
+    assert_eq!(b.res_body, [0, 159, 146, 150]);
+}
+
+#[test]
+fn repeater_file_is_exported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("r.pxproj");
+    let project = Project::create(&dir, None).unwrap();
+    std::fs::write(project.repeater_path(), "{\"tabs\":[]}").unwrap();
+    project.close();
+    let zip = tmp.path().join("r.zip");
+    Project::export_dir(&dir, &zip, &mut |_, _| true).unwrap();
+    let dest = tmp.path().join("s.pxproj");
+    Project::extract_zip(&zip, &dest, &mut |_, _| true).unwrap();
+    assert_eq!(std::fs::read_to_string(dest.join("repeater.json")).unwrap(), "{\"tabs\":[]}");
 }

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -23,6 +23,25 @@ pub(crate) struct Upstream {
     pub(super) conn: Conn<Box<dyn Io>>,
     /// 平文 HTTP を上流プロキシへ送るとき: absolute-form にして送る
     forward: Option<Forward>,
+    /// 接続にかかった時間。最初にこの接続で送るリクエストが取り出す（再利用したリクエストには付けない）
+    pub(crate) timing: Option<ConnectTiming>,
+}
+
+/// 接続の各段階にかかった時間。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ConnectTiming {
+    /// 接続の制限（同時接続数・頻度）による待ち
+    pub(crate) queued: Duration,
+    pub(crate) dns: Duration,
+    /// TCP の接続。上流プロキシを使うなら、その CONNECT の応答まで
+    pub(crate) connect: Duration,
+    pub(crate) tls: Option<Duration>,
+}
+
+impl ConnectTiming {
+    pub(crate) fn total(&self) -> Duration {
+        self.queued + self.dns + self.connect + self.tls.unwrap_or_default()
+    }
 }
 
 /// 平文 HTTP を上流プロキシへ送るときの書き換え。
@@ -67,14 +86,18 @@ impl Upstream {
 }
 
 /// TCP で接続する。接続先は hosts の設定で差し替える（SNI・証明書の検証は元のホスト名で行う）。
-async fn dial(ctx: &ProxyContext, host: &str, port: u16) -> Result<TcpStream> {
+/// 名前解決と接続にかかった時間を `timing` に足す。
+async fn dial(ctx: &ProxyContext, host: &str, port: u16, timing: &mut ConnectTiming) -> Result<TcpStream> {
     let pinned = ctx.interceptor.rules().resolve(host);
     let via = pinned.map(|ip| format!(" (hosts: {ip})")).unwrap_or_default();
+    let started = Instant::now();
+    let mut resolved = None;
     let dial = async {
         let addrs: Vec<SocketAddr> = match pinned {
             Some(ip) => vec![SocketAddr::new(ip, port)],
             None => tokio::net::lookup_host((host, port)).await?.collect(),
         };
+        resolved = Some(Instant::now());
         // 透過プロキシで OS の hosts ファイルを 127.0.0.1 に向けていると、上流への接続も自分に戻ってきて無限ループになる
         let (own, others): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| ctx.is_own_listener(*a));
         if others.is_empty() && !own.is_empty() {
@@ -97,6 +120,9 @@ async fn dial(ctx: &ProxyContext, host: &str, port: u16) -> Result<TcpStream> {
         .await
         .map_err(|_| ProxyError::Upstream(format!("connect timeout {host}:{port}{via}")))??;
     let _ = tcp.set_nodelay(true);
+    let resolved = resolved.unwrap_or(started);
+    timing.dns += resolved - started;
+    timing.connect += resolved.elapsed();
     Ok(tcp)
 }
 
@@ -104,15 +130,27 @@ async fn dial(ctx: &ProxyContext, host: &str, port: u16) -> Result<TcpStream> {
 /// `tunnel` なら平文 HTTP でも上流プロキシに CONNECT する（TLS パススルー用）。
 /// 接続の制限（同時接続数・頻度）に掛かる間はここで待つ。
 pub(super) async fn open(ctx: &ProxyContext, t: &Target, tunnel: bool) -> Result<(Box<dyn Io>, Option<Forward>)> {
+    open_timed(ctx, t, tunnel, &mut ConnectTiming::default()).await
+}
+
+/// `open` と同じ。各段階にかかった時間を `timing` に記録する。
+async fn open_timed(
+    ctx: &ProxyContext,
+    t: &Target,
+    tunnel: bool,
+    timing: &mut ConnectTiming,
+) -> Result<(Box<dyn Io>, Option<Forward>)> {
     // 待っている間に設定が変わることがあるので、毎回読み直す
+    let queued = Instant::now();
     let permit = Limiter::acquire(&ctx.limiter, || ctx.interceptor.rules().settings.limits).await;
+    timing.queued = queued.elapsed();
     let rules = ctx.interceptor.rules();
     let Some(proxy) = rules.upstream_for(&t.host) else {
-        let tcp = dial(ctx, &t.host, t.port).await?;
+        let tcp = dial(ctx, &t.host, t.port, timing).await?;
         // 接続を閉じるまで同時接続数の枠を持つ
         return Ok((Box::new(Limited { inner: tcp, _permit: permit }), None));
     };
-    let tcp = dial(ctx, &proxy.host, proxy.port)
+    let tcp = dial(ctx, &proxy.host, proxy.port, timing)
         .await
         .map_err(|e| ProxyError::Upstream(format!("上流プロキシ {}:{} に接続できません: {e}", proxy.host, proxy.port)))?;
     let io = Limited { inner: tcp, _permit: permit };
@@ -134,6 +172,7 @@ pub(super) async fn open(ctx: &ProxyContext, t: &Target, tunnel: bool) -> Result
     }
     req.push_str("\r\n");
     let mut conn = Conn::new(io);
+    let handshake = Instant::now();
     let res = tokio::time::timeout(CONNECT_TIMEOUT, async {
         conn.io.write_all(req.as_bytes()).await?;
         conn.read_response_head().await
@@ -148,6 +187,7 @@ pub(super) async fn open(ctx: &ProxyContext, t: &Target, tunnel: bool) -> Result
         }
         None => return Err(ProxyError::Upstream("上流プロキシが CONNECT の途中で切断しました".into())),
     }
+    timing.connect += handshake.elapsed();
     let Conn { io, buf } = conn;
     let io: Box<dyn Io> = if buf.is_empty() { Box::new(io) } else { Box::new(Prefixed { prefix: buf, inner: io }) };
     Ok((io, None))
@@ -155,15 +195,19 @@ pub(super) async fn open(ctx: &ProxyContext, t: &Target, tunnel: bool) -> Result
 
 /// 上流へ接続する（HTTPS なら TLS まで張る）。
 pub(crate) async fn connect(ctx: &ProxyContext, t: &Target) -> Result<Upstream> {
-    let (io, forward) = open(ctx, t, false).await?;
+    let mut timing = ConnectTiming::default();
+    let (io, forward) = open_timed(ctx, t, false, &mut timing).await?;
     let io: Box<dyn Io> = match t.scheme {
         Scheme::Http => io,
         Scheme::Https => {
             let name = ServerName::try_from(t.host.clone())?;
-            Box::new(TlsConnector::from(ctx.client_tls.clone()).connect(name, io).await?)
+            let handshake = Instant::now();
+            let tls = TlsConnector::from(ctx.client_tls.clone()).connect(name, io).await?;
+            timing.tls = Some(handshake.elapsed());
+            Box::new(tls)
         }
     };
-    Ok(Upstream { conn: Conn::new(io), forward })
+    Ok(Upstream { conn: Conn::new(io), forward, timing: Some(timing) })
 }
 
 /// 上流の最終レスポンスのヘッドを読む。1xx（101 以外）はクライアントへ中継して読み飛ばす。
@@ -186,13 +230,14 @@ mod tests {
         let up = Upstream {
             conn: Conn::new(io()),
             forward: Some(Forward { authority: "example.com:8080".into(), auth: Some("Basic dTpw".into()) }),
+            timing: None,
         };
         let out = up.request_head(b"GET /a?b HTTP/1.1\r\nHost: example.com:8080\r\n\r\n");
         assert_eq!(
             &out[..],
             b"GET http://example.com:8080/a?b HTTP/1.1\r\nProxy-Authorization: Basic dTpw\r\nHost: example.com:8080\r\n\r\n"
         );
-        let direct = Upstream { conn: Conn::new(io()), forward: None };
+        let direct = Upstream { conn: Conn::new(io()), forward: None, timing: None };
         assert!(matches!(direct.request_head(b"GET / HTTP/1.1\r\n\r\n"), Cow::Borrowed(_)));
     }
 }

@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::LazyConfigAcceptor;
 
-pub(crate) use exchange::{new_flow, now_us, parse_edited_request};
+pub(crate) use exchange::{new_flow, now_us, parse_edited_request, timing};
 pub(crate) use target::{Scheme, Target, parse_absolute, parse_authority};
 pub(crate) use upstream::connect;
 

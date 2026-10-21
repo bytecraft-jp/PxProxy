@@ -222,6 +222,7 @@ impl PxApp {
         let enabled = self.ctx.interceptor().is_enabled();
         let selected = self.intercept.selected.and_then(|id| self.intercept.held.iter().find(|h| h.id == id).cloned());
         let mut to_repeater = false;
+        let mut to_intruder = false;
         ui.horizontal(|ui| {
             let (label, color) = if enabled { ("● Intercept ON", GREEN) } else { ("○ Intercept OFF", Color32::GRAY) };
             if ui.add(egui::Button::new(RichText::new(label).color(color).strong()).min_size(egui::vec2(140.0, 0.0))).clicked()
@@ -251,6 +252,7 @@ impl PxApp {
                         .button("Repeater に送る")
                         .on_hover_text("編集中の内容で Repeater タブを開きます（Ctrl+R）。停止中のリクエストはそのまま残ります")
                         .clicked();
+                    to_intruder = ui.button("Intruder に送る").clicked();
                 }
                 let encoding = editor.content_encoding();
                 let resp = ui
@@ -268,6 +270,16 @@ impl PxApp {
                 }
             }
         });
+        if to_intruder {
+            if let Some(h) = &selected
+                && let Some(e) = self.intercept.editors.get(&h.id)
+            {
+                let origin = Origin { https: h.scheme == "https", host: h.host.clone(), port: h.port };
+                let (text, binary) = (e.text.clone(), e.binary_body.clone());
+                self.open_in_intruder(origin, text, binary);
+            }
+            return;
+        }
         if to_repeater {
             self.intercept_to_repeater();
             return;

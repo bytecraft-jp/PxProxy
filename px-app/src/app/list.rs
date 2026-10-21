@@ -71,6 +71,7 @@ impl PxApp {
                 self.status = format!("サイトマップの読み込みエラー: {e}");
             }
             self.findings.dirty = true;
+            self.endpoints.dirty = true;
             if let Some(d) = &mut self.detail {
                 d.refresh_ws(&reader);
             }
@@ -102,7 +103,9 @@ impl PxApp {
                 let ws = (d.summary.status == Some(101)).then(|| reader.ws_messages(id, 0).unwrap_or_default());
                 let kept = [d.req_body.len(), d.res_body.len()];
                 self.forget_detail_images();
-                self.detail = Some(Detail::new(d.summary, findings, kept, [request, response], originals, ws));
+                let mut detail = Detail::new(d.summary, findings, kept, [request, response], originals, ws);
+                detail.timing = d.timing;
+                self.detail = Some(detail);
                 self.selection = None;
                 self.search.reset_position();
             }

@@ -9,7 +9,7 @@ use egui::collapsing_header::CollapsingState;
 use px_store::{Reader, SiteFilter};
 
 use super::PxApp;
-use super::screen_map::{self, ScreenKey, ScreenMap};
+use super::screen_map::{ScreenKey, ScreenMap};
 
 /// ツリーの 1 ノード（パスの 1 区切り）。`count` は配下の通信の数。
 #[derive(Default)]
@@ -37,7 +37,7 @@ struct HostKey {
 
 impl HostKey {
     fn origin(&self) -> String {
-        screen_map::origin(&self.scheme, &self.host, self.port)
+        px_store::codec::origin(&self.scheme, &self.host, self.port)
     }
 }
 

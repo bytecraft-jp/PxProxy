@@ -6,6 +6,7 @@ use egui::{Align, Layout, RichText};
 use egui_extras::{Column, TableBuilder};
 use px_store::{Finding, FindingGroup, Severity, passive};
 
+use super::export::{self, CopyAs};
 use super::style::{severity_color, status_color};
 use super::PxApp;
 
@@ -152,7 +153,9 @@ impl PxApp {
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
         let mut clicked = None;
         let mut to_repeater = None;
+        let mut to_intruder = None;
         let mut to_comparer = None;
+        let mut to_copy: Option<(i64, CopyAs)> = None;
         let items = &self.findings.items;
         let reader = self.reader.as_ref();
         let cache = &mut self.history.cache;
@@ -211,9 +214,15 @@ impl PxApp {
                         if ui.button("Repeater に送る").clicked() {
                             to_repeater = Some(f.flow_id);
                         }
+                        if ui.button("Intruder に送る").clicked() {
+                            to_intruder = Some(f.flow_id);
+                        }
                         if ui.button("Comparer に送る").clicked() {
                             to_comparer = Some(f.flow_id);
                         }
+                        let mut copy = None;
+                        export::copy_menu(ui, &mut copy);
+                        to_copy = copy.map(|c| (f.flow_id, c)).or(to_copy);
                     });
                 });
             });
@@ -223,8 +232,14 @@ impl PxApp {
         if let Some(id) = to_repeater {
             self.send_to_repeater(id);
         }
+        if let Some(id) = to_intruder {
+            self.send_to_intruder(id);
+        }
         if let Some(id) = to_comparer {
             self.send_to_comparer(id);
+        }
+        if let Some((id, what)) = to_copy {
+            self.copy_request(id, what);
         }
     }
 }

@@ -4,11 +4,13 @@ mod app;
 mod cli;
 mod codec;
 mod diff;
+mod endpoints;
 mod fonts;
 mod graphql;
 mod highlight;
 mod params;
 mod protobuf;
+mod snippet;
 mod view;
 
 fn main() -> eframe::Result {

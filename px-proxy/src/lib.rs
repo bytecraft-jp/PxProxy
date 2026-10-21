@@ -3,6 +3,7 @@
 pub mod ca;
 pub mod http1;
 pub mod intercept;
+pub mod intruder;
 mod limit;
 pub mod mock;
 mod repeater;
@@ -106,23 +107,31 @@ impl ProxyContext {
         *self.observer.write() = observer;
     }
 
-    fn submit(&self, flow: NewFlow) {
+    /// 記録する。記録した ID を返す（案件を開いていなければ None）。
+    fn submit(&self, mut flow: NewFlow) -> Option<i64> {
+        finish_timing(&mut flow);
         if let Some(o) = self.observer.read().as_ref() {
             o(&flow);
         }
-        if let Some(s) = self.sink.read().as_ref() {
-            s.submit(flow);
-        }
+        self.sink.read().as_ref().map(|s| s.submit(flow))
     }
 
     /// 記録して、続けて同じ案件へ書き込むための sink と記録した ID を返す（WebSocket のメッセージ用）。
     /// 案件を切り替えても、接続が続く間は元の案件に書く。
-    fn submit_with_sink(&self, flow: NewFlow) -> Option<(FlowSink, i64)> {
+    fn submit_with_sink(&self, mut flow: NewFlow) -> Option<(FlowSink, i64)> {
+        finish_timing(&mut flow);
         if let Some(o) = self.observer.read().as_ref() {
             o(&flow);
         }
         let sink = self.sink.read().clone()?;
         let id = sink.submit(flow);
         Some((sink, id))
+    }
+}
+
+/// 所要時間の内訳の「受信」を、全体から他の段階を引いた残りにする。
+fn finish_timing(flow: &mut NewFlow) {
+    if let Some(t) = &mut flow.timing {
+        t.receive_us = (flow.duration_us - t.before_send_us() - t.send_us - t.wait_us).max(0);
     }
 }

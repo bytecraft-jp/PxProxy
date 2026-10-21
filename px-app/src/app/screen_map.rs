@@ -26,12 +26,6 @@ const MAX_PENDING: usize = 256;
 /// 画面名を表示する最大の文字数
 const MAX_NAME: usize = 40;
 
-/// `https://example.com`（既定のポートは省く）。
-pub(super) fn origin(scheme: &str, host: &str, port: u16) -> String {
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    if port == default_port { format!("{scheme}://{host}") } else { format!("{scheme}://{host}:{port}") }
-}
-
 /// 画面の識別子。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct ScreenKey {
@@ -201,7 +195,7 @@ impl ScreenMap {
             return Ok(());
         }
         let Some(detail) = reader.detail(row.id)? else { return Ok(()) };
-        let origin = origin(&row.scheme, &row.host, row.port);
+        let origin = px_store::codec::origin(&row.scheme, &row.host, row.port);
         let url = format!("{origin}{}", strip_fragment(&row.target));
         let request = format!("{} {path}", row.method);
         // リダイレクトの続きなら、最初のリクエストの遷移元・ボタン名を引き継ぐ
@@ -402,7 +396,7 @@ fn strip_query(url: &str) -> &str {
 
 /// URL のクエリと、リクエストの Body（application/x-www-form-urlencoded とみなす）の name=value。
 fn params(url: &str, body: &[u8]) -> Vec<(String, String)> {
-    let decode = |s: &str| String::from_utf8_lossy(&url_decode(s)).into_owned();
+    let decode = |s: &str| String::from_utf8_lossy(&url_decode(s.as_bytes())).into_owned();
     let query = strip_fragment(url).split_once('?').map_or("", |(_, q)| q);
     let body = String::from_utf8_lossy(&body[..body.len().min(MAX_PARAMS)]);
     query
@@ -694,6 +688,7 @@ mod tests {
             orig_response: None,
             req_body_total: None,
             res_body_total: None,
+            timing: None,
         }
     }
 

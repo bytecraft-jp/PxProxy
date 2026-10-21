@@ -9,13 +9,17 @@ use zip::write::SimpleFileOptions;
 
 use crate::reader::Reader;
 use crate::writer::{CommitHook, FlowSink, Writer, open_conn};
-use crate::{Result, StoreError, schema};
+use crate::{Result, StoreError, har, schema};
 
 pub const MANIFEST_FILE: &str = "project.toml";
 pub const DB_FILE: &str = "project.sqlite";
 pub const BODIES_DIR: &str = "bodies";
 /// 案件ごとの設定（Scope / Intercept ルール）。中身は利用側が決める。
 pub const SETTINGS_FILE: &str = "settings.toml";
+/// Repeater のタブ。中身は利用側が決める。
+pub const REPEATER_FILE: &str = "repeater.json";
+/// Intruder の設定と送信結果。中身は利用側が決める。
+pub const INTRUDER_FILE: &str = "intruder.json";
 pub const FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +95,14 @@ impl Project {
         self.dir.join(SETTINGS_FILE)
     }
 
+    pub fn repeater_path(&self) -> PathBuf {
+        self.dir.join(REPEATER_FILE)
+    }
+
+    pub fn intruder_path(&self) -> PathBuf {
+        self.dir.join(INTRUDER_FILE)
+    }
+
     pub fn sink(&self) -> FlowSink {
         self.writer.sink()
     }
@@ -121,6 +133,23 @@ impl Project {
             let _ = fs::remove_file(dest);
         }
         result
+    }
+
+    /// `ids` の通信を HAR に書き出す（TLS パススルーは除く）。書いた件数を返す。
+    /// `Project` を借りないので別スレッドから呼べる。失敗・中止時は書きかけのファイルを消す。
+    pub fn export_har(dir: &Path, ids: &[i64], dest: &Path, progress: Progress<'_>) -> Result<usize> {
+        let reader = Reader::open(&dir.join(DB_FILE), dir.join(BODIES_DIR))?;
+        let result = fs::File::create(dest).map_err(StoreError::from).and_then(|f| har::write(&reader, ids, f, progress));
+        if result.is_err() {
+            let _ = fs::remove_file(dest);
+        }
+        result
+    }
+
+    /// HAR ファイルの通信を `sink` の案件に取り込む。取り込んだ件数を返す。別スレッドから呼べる。
+    /// 取り込んだ通信は `FlowSource::Import` として、HAR の開始時刻の順に記録する。
+    pub fn import_har(src: &Path, sink: &FlowSink, progress: Progress<'_>) -> Result<usize> {
+        har::import(&fs::read(src)?, sink, progress)
     }
 
     /// zip を `dest_dir` に展開して開く。
@@ -188,8 +217,10 @@ fn write_zip(dir: &Path, snapshot: &Path, dest: &Path, progress: Progress<'_>) -
         Ok(())
     };
     push(MANIFEST_FILE.into(), dir.join(MANIFEST_FILE), true)?;
-    if dir.join(SETTINGS_FILE).exists() {
-        push(SETTINGS_FILE.into(), dir.join(SETTINGS_FILE), true)?;
+    for name in [SETTINGS_FILE, REPEATER_FILE, INTRUDER_FILE] {
+        if dir.join(name).exists() {
+            push(name.into(), dir.join(name), true)?;
+        }
     }
     push(DB_FILE.into(), snapshot.to_path_buf(), true)?;
     let mut stack = vec![dir.join(BODIES_DIR)];

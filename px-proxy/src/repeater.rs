@@ -9,7 +9,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::http1::{BodyKind, rebuild_message};
 use crate::mock::MockRequest;
-use crate::server::{Scheme, Target, connect, new_flow, now_us, parse_absolute, parse_authority, parse_edited_request};
+use crate::server::{Scheme, Target, connect, new_flow, now_us, parse_absolute, parse_authority, parse_edited_request, timing};
 use crate::{ProxyContext, ProxyError, Result};
 
 /// 接続から応答の読み終わりまでの上限
@@ -44,13 +44,7 @@ impl Origin {
 impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let scheme = if self.https { "https" } else { "http" };
-        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        let default_port = if self.https { 443 } else { 80 };
-        if self.port == default_port {
-            write!(f, "{scheme}://{host}")
-        } else {
-            write!(f, "{scheme}://{host}:{}", self.port)
-        }
+        f.write_str(&px_store::codec::origin(scheme, &self.host, self.port))
     }
 }
 
@@ -68,12 +62,18 @@ impl ProxyContext {
     /// リクエストを送って結果のフローを返す。送れたもの（失敗含む）は History にも記録する。
     /// ヘッドが解析できず送らなかった場合だけ Err。
     pub async fn repeat(&self, req: RepeatRequest) -> Result<NewFlow> {
+        Ok(self.send_recorded(req, FlowSource::Repeater).await?.0)
+    }
+
+    /// `repeat` と同じく送って記録し、結果のフローと記録した ID（案件を開いていなければ None）を返す。
+    /// `source` は History に出す発生元（Repeater / Intruder）。
+    pub async fn send_recorded(&self, req: RepeatRequest, source: FlowSource) -> Result<(NewFlow, Option<i64>)> {
         let rb = rebuild_message(&req.head, &req.body, true, req.fix_content_length);
         let head = parse_edited_request(&rb.head).await?;
         let target = req.origin.target();
         let path = parse_absolute(&head.target).map_or_else(|| head.target.clone(), |(_, p)| p);
         let mut flow = new_flow(&target, now_us(), &head.method, path, rb.head.clone(), req.body);
-        flow.source = FlowSource::Repeater;
+        flow.source = source;
 
         let started = Instant::now();
         // ダミーサーバのホストなら、プロキシ経由と同じ応答を返す（本物のホストへは送らない）
@@ -85,15 +85,17 @@ impl ProxyContext {
             flow.res_head = Some(res.head);
             flow.res_body = res.body;
             flow.duration_us = started.elapsed().as_micros() as i64;
-            self.submit(flow.clone());
-            return Ok(flow);
+            let id = self.submit(flow.clone());
+            return Ok((flow, id));
         }
         let result = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
             let mut up = connect(self, &target).await?;
+            let send_start = Instant::now();
             let wire = up.request_head(&rb.head).into_owned();
             up.io.write_all(&wire).await?;
             up.io.write_all(&rb.body_wire).await?;
             up.io.flush().await?;
+            let sent = Instant::now();
             // 1xx（101 以外）は読み飛ばす
             let res_head = loop {
                 match up.read_response_head().await? {
@@ -102,6 +104,7 @@ impl ProxyContext {
                     None => return Err(ProxyError::Upstream("connection closed before response".into())),
                 }
             };
+            flow.timing = Some(timing(started, up.timing.take(), send_start, sent, Instant::now()));
             flow.status = Some(res_head.status);
             flow.res_head = Some(res_head.raw.clone());
             let body = up.read_body(BodyKind::for_response(&res_head, &head.method)?).await?;
@@ -115,8 +118,10 @@ impl ProxyContext {
         if let Err(e) = result {
             flow.error = Some(e.to_string());
         }
-        self.submit(flow.clone());
-        Ok(flow)
+        let id = self.submit(flow.clone());
+        // 記録と同じく、受信の時間を残りから決めておく
+        crate::finish_timing(&mut flow);
+        Ok((flow, id))
     }
 }
 

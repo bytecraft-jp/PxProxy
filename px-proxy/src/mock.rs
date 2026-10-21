@@ -1,6 +1,7 @@
 //! ダミーサーバ（仮想 Web サーバ）: 指定したホスト宛てのリクエストを上流へ送らず、パスごとに設定した応答を返す。
 //! 待受は増やさず、プロキシに届いた通信をホスト名で振り分ける（HTTP / HTTPS・ポートは問わない）。
 
+use px_store::codec::{url_decode, url_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::rules::glob;
@@ -325,7 +326,7 @@ fn placeholder(expr: &str, req: &MockRequest<'_>) -> Option<Vec<u8>> {
     Some(match escape {
         None => value.clone(),
         Some("html") => html_escape(&text()).into_bytes(),
-        Some("url") => url_encode(&value).into_bytes(),
+        Some("url") => url_encode(&value, false).into_bytes(),
         // 引用符の内側に埋め込む形（前後の " は付けない）
         Some("json") => {
             let quoted = serde_json::Value::String(text()).to_string();
@@ -361,36 +362,6 @@ fn json_value(body: &[u8], path: &str) -> Option<Vec<u8>> {
         serde_json::Value::String(s) => s.clone().into_bytes(),
         other => other.to_string().into_bytes(),
     })
-}
-
-fn url_decode(s: &[u8]) -> Vec<u8> {
-    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        match s[i] {
-            b'+' => out.push(b' '),
-            b'%' => match (s.get(i + 1).and_then(|b| hex(*b)), s.get(i + 2).and_then(|b| hex(*b))) {
-                (Some(h), Some(l)) => {
-                    out.push(h << 4 | l);
-                    i += 2;
-                }
-                _ => out.push(b'%'),
-            },
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    out
-}
-
-fn url_encode(s: &[u8]) -> String {
-    s.iter()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (*b as char).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 fn html_escape(s: &str) -> String {

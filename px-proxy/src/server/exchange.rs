@@ -2,14 +2,14 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use px_store::{FlowSink, FlowSource, NewFlow, classify, content_type};
+use px_store::{FlowSink, FlowSource, NewFlow, Timing, classify, content_type};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::stream::Prefixed;
 use super::target::{Route, Target, route_request};
-use super::upstream::{Upstream, connect, read_final_head};
+use super::upstream::{ConnectTiming, Upstream, connect, read_final_head};
 use crate::http1::{BodyKind, Conn, RelayError, RequestHead, ResponseHead, rebuild_message};
 use crate::intercept::{Decision, Direction, Held};
 use crate::mock::{MockRequest, MockServer};
@@ -24,6 +24,24 @@ const STREAM_REQUEST_OVER: u64 = 1024 * 1024;
 
 pub(crate) fn now_us() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0)
+}
+
+/// 所要時間の内訳（受信の時間は記録するときに残りから決める）。
+/// `conn` は新しく接続したときの各段階の時間、`send_start` / `sent` / `head` はリクエストを送り始めた・送り終えた・
+/// レスポンスのヘッドを受け取った時刻。
+pub(crate) fn timing(started: Instant, conn: Option<ConnectTiming>, send_start: Instant, sent: Instant, head: Instant) -> Timing {
+    let us = |d: Duration| d.as_micros() as i64;
+    let setup = conn.map_or(Duration::ZERO, |c| c.total() - c.queued);
+    Timing {
+        // 接続の空き待ち（queued）もここに入る
+        blocked_us: us(send_start.saturating_duration_since(started).saturating_sub(setup)),
+        dns_us: conn.map(|c| us(c.dns)),
+        connect_us: conn.map(|c| us(c.connect)),
+        tls_us: conn.and_then(|c| c.tls).map(us),
+        send_us: us(sent.saturating_duration_since(send_start)),
+        wait_us: us(head.saturating_duration_since(sent)),
+        receive_us: 0,
+    }
 }
 
 /// 段階ごとの結果。`Done` なら記録とクライアントへの応答（または切断）は済んでいて、この接続を終える。
@@ -214,6 +232,8 @@ where
         Ok(c) => c,
         Err(e) => return fail(client, ctx, flow, ex.started, e).await,
     };
+    let conn = up.timing.take();
+    let send_start = Instant::now();
     let wire = up.request_head(&ex.wire_head).into_owned();
     if let Err(e) = up.io.write_all(&wire).await {
         return fail(client, ctx, flow, ex.started, e.into()).await;
@@ -232,10 +252,14 @@ where
             return Ok(Step::Done);
         }
     }
+    let sent = Instant::now();
     let res = read_final_head(&mut up, &mut client.io).await;
     *upstream = Some((ex.target.clone(), up));
     match res {
-        Ok(Some(h)) => Ok(Step::Next((flow, h))),
+        Ok(Some(h)) => {
+            flow.timing = Some(timing(ex.started, conn, send_start, sent, Instant::now()));
+            Ok(Step::Next((flow, h)))
+        }
         Ok(None) => {
             let e = ProxyError::Upstream("connection closed before response".into());
             fail(client, ctx, flow, ex.started, e).await
@@ -319,7 +343,7 @@ async fn send_buffered_request<S>(
     upstream: &mut Option<(Target, Upstream)>,
     ctx: &ProxyContext,
     ex: &Exchange,
-    flow: NewFlow,
+    mut flow: NewFlow,
     body: &[u8],
 ) -> Result<Step<(NewFlow, ResponseHead)>>
 where
@@ -337,21 +361,27 @@ where
             }
         }
         let up = &mut upstream.as_mut().expect("connected").1;
+        let conn = up.timing.take();
+        let send_start = Instant::now();
         let result: Result<_> = async {
             let wire = up.request_head(&ex.wire_head).into_owned();
             up.io.write_all(&wire).await?;
             up.io.write_all(body).await?;
             up.io.flush().await?;
-            read_final_head(up, &mut client.io).await
+            let sent = Instant::now();
+            Ok((read_final_head(up, &mut client.io).await?, sent))
         }
         .await;
         match result {
-            Ok(Some(h)) => return Ok(Step::Next((flow, h))),
-            Ok(None) | Err(_) if reused && !retried => {
+            Ok((Some(h), sent)) => {
+                flow.timing = Some(timing(ex.started, conn, send_start, sent, Instant::now()));
+                return Ok(Step::Next((flow, h)));
+            }
+            Ok((None, _)) | Err(_) if reused && !retried => {
                 retried = true;
                 *upstream = None;
             }
-            Ok(None) => {
+            Ok((None, _)) => {
                 let e = ProxyError::Upstream("connection closed before response".into());
                 return fail(client, ctx, flow, ex.started, e).await;
             }
@@ -604,6 +634,7 @@ pub(crate) fn new_flow(
         orig_response: None,
         req_body_total: None,
         res_body_total: None,
+        timing: None,
     }
 }
 

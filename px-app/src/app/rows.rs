@@ -129,6 +129,7 @@ impl PxApp {
         if self.history.pending_deletes.is_empty() {
             self.site_map.reset();
             self.findings.reload();
+            self.endpoints.reset();
         }
     }
 

@@ -69,6 +69,7 @@ impl Recorder {
             orig_response: None,
             req_body_total: None,
             res_body_total: None,
+            timing: None,
         });
     }
 }

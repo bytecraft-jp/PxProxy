@@ -3,7 +3,7 @@ use rusqlite::{Connection, params};
 use crate::Result;
 use crate::classify::{classify, content_type};
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// 接続設定。journal_mode の変更は書き込み接続でのみ行う。
 pub fn tune(conn: &Connection, writable: bool) -> Result<()> {
@@ -79,6 +79,21 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             "BEGIN;
              ALTER TABLE flows ADD COLUMN color INTEGER;
              PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+    }
+    if version < 6 {
+        // v6: 所要時間の内訳（マイクロ秒）。t_blocked が NULL なら測っていない
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE flows ADD COLUMN t_blocked INTEGER;
+             ALTER TABLE flows ADD COLUMN t_dns INTEGER;
+             ALTER TABLE flows ADD COLUMN t_connect INTEGER;
+             ALTER TABLE flows ADD COLUMN t_tls INTEGER;
+             ALTER TABLE flows ADD COLUMN t_send INTEGER;
+             ALTER TABLE flows ADD COLUMN t_wait INTEGER;
+             ALTER TABLE flows ADD COLUMN t_receive INTEGER;
+             PRAGMA user_version = 6;
              COMMIT;",
         )?;
     }

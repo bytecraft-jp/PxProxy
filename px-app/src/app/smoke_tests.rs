@@ -29,6 +29,7 @@ fn flow(host: &str, target: &str, status: u16, res_head: &str, res_body: &[u8]) 
         orig_response: None,
         req_body_total: None,
         res_body_total: None,
+        timing: None,
     }
 }
 
@@ -39,7 +40,9 @@ fn recorded_project(dir: &std::path::Path) {
     let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: Apache/2.4.1\r\n\r\n";
     sink.submit(flow("example.com", "/a/b", 200, html, b"<html><body><p>one</p></body></html>"));
     let json = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
-    sink.submit(flow("example.com", "/a/c?x=1", 200, json, br#"{"user":"alice","role":"admin"}"#));
+    let mut api = flow("example.com", "/a/c?x=1", 200, json, br#"{"user":"alice","role":"admin"}"#);
+    api.timing = Some(px_store::Timing { blocked_us: 500, dns_us: Some(1500), connect_us: Some(2000), tls_us: Some(3000), send_us: 0, wait_us: 4000, receive_us: 1000 });
+    sink.submit(api);
     let ws = sink.submit(flow("chat.example.com", "/ws", 101, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n", b""));
     for (i, text) in [r#"{"hello":1}"#, "pong"].iter().enumerate() {
         sink.submit_ws(WsMessage {
@@ -185,6 +188,19 @@ fn every_tab_renders_recorded_traffic() {
     assert_eq!(h.state().tab, Tab::Repeater);
     assert!(has_label(&h, "パラメータ表") && has_label(&h, "Cookie"));
     assert!(h.query_all_by_value("x").next().is_some(), "Query の名前");
+    // curl としてコピー
+    h.state_mut().copy_request(2, super::export::CopyAs::Code(crate::snippet::Format::Curl));
+    assert!(h.state().status.contains("curl"), "{}", h.state().status);
+    // タブは案件フォルダに保存し、開き直すと戻る
+    h.state_mut().save_repeater(true);
+    let saved = std::fs::read_to_string(h.state().project.as_ref().unwrap().repeater_path()).unwrap();
+    assert!(saved.contains("/a/c?x=1"), "{saved}");
+    h.state_mut().clear_repeater();
+    assert_eq!(h.state().repeater.len(), 0);
+    h.state_mut().load_repeater();
+    h.run_steps(2);
+    assert_eq!(h.state().repeater.len(), 1);
+    assert!(h.query_all_by_value("x").next().is_some(), "戻したタブの Request");
 
     // Intercept: 止めたリクエストの横にも表が出る
     let head = b"GET /s?q=1 HTTP/1.1\r\nHost: example.com\r\nCookie: sid=abc\r\n\r\n".to_vec();
@@ -215,6 +231,12 @@ fn every_tab_renders_recorded_traffic() {
     h.state_mut().tab = Tab::Findings;
     h.run_steps(3);
     assert!(has_label(&h, "ソフトウェアのバージョンを開示"));
+
+    // 集計: TLS パススルーを除く 4 つのエンドポイント
+    h.state_mut().tab = Tab::Endpoints;
+    h.run_steps(3);
+    assert!(has_label(&h, "4 エンドポイント"));
+    assert!(has_label(&h, "/a/c") && has_label(&h, "/big.bin"));
 
     // 設定
     h.state_mut().tab = Tab::Settings;
@@ -305,4 +327,50 @@ fn every_tab_renders_recorded_traffic() {
     assert_eq!(h.state().project.as_ref().map(|p| p.manifest().name.as_str()), Some("empty"));
     assert!(h.state().history.ids.is_empty());
     assert!(h.state().status.contains("初期化しました"), "{}", h.state().status);
+
+    // Intruder: 2 つの位置を Pitchfork で送り、結果・詳細・案件への保存を確認する。
+    let path = h.state().project.as_ref().unwrap().intruder_path();
+    let data = serde_json::json!({ "config": {
+        "origin": "http://intruder.test",
+        "text": "POST /?id=§0§ HTTP/1.1\nHost: intruder.test\nContent-Type: application/x-www-form-urlencoded\n\nx=§old§",
+        "kind": "Pitchfork", "sets": [{"text":"one\ntwo"}, {"text":"a\nb"}], "concurrency": 2
+    }});
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    h.state_mut().load_intruder();
+    let settings = px_proxy::ProjectSettings {
+        mock_servers: vec![px_proxy::MockServer { host: "intruder.test".into(), routes: vec![px_proxy::MockRoute {
+            body: "{{query.id}}:{{form.x}}".into(), ..Default::default()
+        }], ..Default::default() }], ..Default::default()
+    };
+    assert_eq!(h.state().ctx.interceptor().set_settings(settings), None);
+    h.get_by_label("Intruder").click();
+    h.run_steps(3);
+    assert_eq!(h.state().tab, Tab::Intruder);
+    assert!(has_label(&h, "送信予定: 2 件"));
+    h.get_by_label("ペイロード").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "位置 1（2 件）") && has_label(&h, "位置 2（2 件）"));
+    h.get_by_label("▶ 開始").click();
+    wait_until(&mut h, |a| a.intruder.show_results() && !a.intruder.running() && a.history.total == 2);
+    h.run_steps(3);
+    assert!(has_label(&h, "完了  2 / 2 件"));
+    assert!(has_label(&h, "1: one | 2: a") && has_label(&h, "1: two | 2: b"));
+    h.get_by_label("1: one | 2: a").click();
+    h.run_steps(3);
+    assert!(h.state().detail.is_some(), "結果を選ぶと Request / Response を表示する");
+    let id = h.state().selected.unwrap();
+    let d = h.state().reader.as_ref().unwrap().detail(id).unwrap().unwrap();
+    assert_eq!(d.summary.source, FlowSource::Intruder);
+    assert_eq!(d.res_body, b"one:a");
+    h.state_mut().save_intruder(true);
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["results"].as_array().unwrap().len(), 2);
+    h.state_mut().clear_intruder();
+    h.state_mut().load_intruder();
+    h.run_steps(3);
+    assert!(!h.state().intruder.running(), "案件を開き直しても自動で再送しない");
+    assert!(has_label(&h, "1: one | 2: a"), "保存した結果が復元される");
+    h.state_mut().send_to_intruder(id);
+    h.run_steps(3);
+    assert!(has_label(&h, "置換位置: 2"), "History の Query / form の値を自動で囲む");
 }

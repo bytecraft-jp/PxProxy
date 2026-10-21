@@ -88,6 +88,22 @@ impl PxApp {
                     self.menu_import();
                 }
                 ui.separator();
+                let shown = self.history.ids.len();
+                if ui
+                    .add_enabled(has_project && idle, egui::Button::new(format!("HAR にエクスポート…（一覧に表示中の {shown} 件）")))
+                    .on_hover_text("History の絞り込み条件に一致する通信を書き出します（TLS パススルーは除く）。行を右クリックすると選んだ行だけを書き出せます")
+                    .clicked()
+                {
+                    self.menu_export_har(self.history.ids.clone());
+                }
+                if ui
+                    .add_enabled(has_project && idle, egui::Button::new("HAR をインポート…"))
+                    .on_hover_text("ブラウザの開発者ツールなどで保存した HAR の通信を、この案件に追加します")
+                    .clicked()
+                {
+                    self.menu_import_har();
+                }
+                ui.separator();
                 if ui
                     .add_enabled(has_project, egui::Button::new("診断対象外の通信を削除…"))
                     .on_hover_text("「診断対象 / ルール」の設定で判定します（確認してから削除します）")
@@ -198,8 +214,10 @@ impl PxApp {
                 (Tab::History, RichText::new("History")),
                 (Tab::SiteMap, RichText::new("サイトマップ")),
                 (Tab::Findings, RichText::new("検出")),
+                (Tab::Endpoints, RichText::new("集計")),
                 (Tab::Intercept, intercept),
                 (Tab::Repeater, repeater),
+                (Tab::Intruder, RichText::new(if self.intruder.running() { "Intruder …" } else { "Intruder" })),
                 (Tab::Comparer, comparer),
                 (Tab::Mock, RichText::new("ダミーサーバ")),
             ] {

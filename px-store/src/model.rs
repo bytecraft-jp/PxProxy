@@ -12,6 +12,8 @@ pub enum FlowSource {
     Tunnel = 3,
     /// ダミーサーバが応答した通信
     Mock = 4,
+    /// HAR から取り込んだ通信
+    Import = 5,
 }
 
 impl FlowSource {
@@ -21,6 +23,7 @@ impl FlowSource {
             2 => Self::Intruder,
             3 => Self::Tunnel,
             4 => Self::Mock,
+            5 => Self::Import,
             _ => Self::Proxy,
         }
     }
@@ -53,6 +56,33 @@ pub struct NewFlow {
     pub req_body_total: Option<u64>,
     /// 同上（レスポンス）
     pub res_body_total: Option<u64>,
+    /// 所要時間の内訳（測っていなければ None）
+    pub timing: Option<Timing>,
+}
+
+/// 所要時間の内訳（マイクロ秒）。HAR の timings と同じ区切り。
+/// `dns` / `connect` / `tls` は新しく接続したときだけ Some（接続を再利用したら None）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Timing {
+    /// 送るまでの待ち: クライアントからの受信・Intercept で止めた時間・接続の空き待ち
+    pub blocked_us: i64,
+    pub dns_us: Option<i64>,
+    /// TCP の接続（上流プロキシを使うなら、その CONNECT まで）
+    pub connect_us: Option<i64>,
+    pub tls_us: Option<i64>,
+    /// リクエストの送信
+    pub send_us: i64,
+    /// 送り終えてからレスポンスのヘッドを受け取るまで（TTFB）
+    pub wait_us: i64,
+    /// レスポンスの Body の受信（Intercept でレスポンスを止めた時間を含む）
+    pub receive_us: i64,
+}
+
+impl Timing {
+    /// 送信を始めるまでの合計
+    pub fn before_send_us(&self) -> i64 {
+        self.blocked_us + self.dns_us.unwrap_or(0) + self.connect_us.unwrap_or(0) + self.tls_us.unwrap_or(0)
+    }
 }
 
 /// `FlowSummary::truncated` のビット（Body の先頭だけを記録した）。
@@ -143,6 +173,7 @@ pub struct FlowDetail {
     pub res_body: Vec<u8>,
     pub orig_request: Option<(Vec<u8>, Vec<u8>)>,
     pub orig_response: Option<(Vec<u8>, Vec<u8>)>,
+    pub timing: Option<Timing>,
 }
 
 /// WebSocket のメッセージ 1 件（分割されたフレームはまとめたもの）。

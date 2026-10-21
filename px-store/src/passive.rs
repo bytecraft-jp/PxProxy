@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::classify::content_type;
+use crate::codec::base64_decode;
 use crate::decode::{decode_content, header, headers};
 
 /// 重要度。値は DB に保存するので変更しないこと（大きいほど重い）。
@@ -447,7 +448,7 @@ fn check_jwts(text: &str, place: &str, seen: &mut HashSet<String>, hit: &mut imp
         }
         let mut parts = token.splitn(3, '.');
         let (Some(h), Some(p), Some(s)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let Some(header) = base64url(h).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+        let Some(header) = base64_decode(h).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
             continue;
         };
         let alg = header.get("alg").and_then(|a| a.as_str()).unwrap_or("");
@@ -460,7 +461,7 @@ fn check_jwts(text: &str, place: &str, seen: &mut HashSet<String>, hit: &mut imp
         if alg.eq_ignore_ascii_case("none") {
             hit(JWT_NONE, format!("{place}: alg={alg}"));
         } else if let Some(hmac_alg) = hmac_alg
-            && let Some(sig) = base64url(s)
+            && let Some(sig) = base64_decode(s)
         {
             let signed = &token[..h.len() + 1 + p.len()];
             if let Some(secret) = WEAK_JWT_SECRETS
@@ -470,36 +471,11 @@ fn check_jwts(text: &str, place: &str, seen: &mut HashSet<String>, hit: &mut imp
                 hit(JWT_WEAK_SECRET, format!("{place}: {alg} の秘密鍵 \"{secret}\""));
             }
         }
-        let payload = base64url(p).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        let payload = base64_decode(p).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         if payload.as_ref().and_then(|v| v.as_object()).is_some_and(|o| !o.contains_key("exp")) {
             hit(JWT_NO_EXP, format!("{place}: alg={alg}"));
         }
     }
-}
-
-/// Base64（URL 安全・標準のどちらも、パディングは省略可）。
-fn base64url(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
 }
 
 /// `i` 以下で最も近い文字の境界。
@@ -633,7 +609,7 @@ mod tests {
 
     #[test]
     fn jwt_checks() {
-        let base64 = base64url("eyJhbGciOiJIUzI1NiJ9").unwrap();
+        let base64 = base64_decode("eyJhbGciOiJIUzI1NiJ9").unwrap();
         assert_eq!(base64, br#"{"alg":"HS256"}"#);
 
         let weak = jwt(r#"{"sub":"a","exp":1}"#, Some("secret"));

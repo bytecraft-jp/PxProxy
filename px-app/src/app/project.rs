@@ -66,6 +66,8 @@ impl PxApp {
                 self.project = Some(project);
                 self.reader = Some(reader);
                 self.load_settings();
+                self.load_repeater();
+                self.load_intruder();
                 self.sync_scope_filter();
                 self.tab = Tab::History;
                 self.reset_list();
@@ -85,7 +87,9 @@ impl PxApp {
         self.intercept.held.clear();
         self.intercept.editors.clear();
         self.intercept.selected = None;
+        self.save_repeater(true);
         self.clear_repeater();
+        self.clear_intruder();
         self.ctx.set_sink(None);
         self.reader = None;
         if let Some(p) = self.project.take() {
@@ -103,6 +107,7 @@ impl PxApp {
         self.history.pending_deletes.clear();
         self.site_map = SiteMap::default();
         self.findings.clear();
+        self.endpoints.clear();
         for uri in self.comparer.image_uris() {
             self.egui_ctx.forget_image(uri);
         }

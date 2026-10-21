@@ -303,6 +303,7 @@ impl State {
                     orig_response: None,
                     req_body_total: None,
                     res_body_total: None,
+                    timing: None,
                 };
                 out.push((r.get(0)?, flow));
             }
@@ -336,12 +337,14 @@ fn insert_flow(tx: &Transaction<'_>, bodies_dir: &Path, id: i64, f: &NewFlow) ->
     let edited = (f.orig_request.is_some() as u8 * EDITED_REQUEST) | (f.orig_response.is_some() as u8 * EDITED_RESPONSE);
     let truncated = (f.req_body_total.is_some() as u8 * TRUNCATED_REQUEST) | (f.res_body_total.is_some() as u8 * TRUNCATED_RESPONSE);
     let kind = classify(&f.target, &f.req_head, ct.as_deref());
+    let t = f.timing.as_ref();
     tx.prepare_cached(
         "INSERT INTO flows(id, source, started_at, duration_us, scheme, host, port, method, target,
                            status, req_head, req_body, req_body_len, res_head, res_body, res_body_len, error,
-                           kind, content_type, edited, orig_req_head, orig_req_body, orig_res_head, orig_res_body, truncated)
+                           kind, content_type, edited, orig_req_head, orig_req_body, orig_res_head, orig_res_body, truncated,
+                           t_blocked, t_dns, t_connect, t_tls, t_send, t_wait, t_receive)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                 ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                 ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
     )?
     .execute(params![
         id,
@@ -369,6 +372,13 @@ fn insert_flow(tx: &Transaction<'_>, bodies_dir: &Path, id: i64, f: &NewFlow) ->
         f.orig_response.as_ref().map(|(h, _)| h),
         orig_res_body.as_ref().map(|h| &h[..]),
         truncated,
+        t.map(|t| t.blocked_us),
+        t.and_then(|t| t.dns_us),
+        t.and_then(|t| t.connect_us),
+        t.and_then(|t| t.tls_us),
+        t.map(|t| t.send_us),
+        t.map(|t| t.wait_us),
+        t.map(|t| t.receive_us),
     ])?;
     Ok(())
 }

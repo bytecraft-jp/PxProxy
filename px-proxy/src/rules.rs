@@ -4,6 +4,7 @@
 use std::net::IpAddr;
 
 use px_store::FlowKind;
+use px_store::codec::base64_encode;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -177,7 +178,7 @@ impl UpstreamProxy {
             _ => return Err(format!("上流プロキシのアドレスは host:port の形で指定してください: {addr}")),
         };
         let auth = (!self.username.is_empty())
-            .then(|| format!("Basic {}", base64(format!("{}:{}", self.username, self.password).as_bytes())));
+            .then(|| format!("Basic {}", base64_encode(format!("{}:{}", self.username, self.password).as_bytes(), false)));
         Ok(Some(ProxyAddr { host, port, auth }))
     }
 }
@@ -189,22 +190,6 @@ pub fn parse_host_list(text: &str) -> Vec<String> {
         .map(|w| w.trim().to_ascii_lowercase())
         .filter(|w| !w.is_empty())
         .collect()
-}
-
-fn base64(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(TABLE[(n >> (18 - 6 * i)) as usize & 63] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// 上流への接続の制限（ルータの IP フラッド検出などに引っ掛からないようにする）。0 は無制限。
@@ -452,8 +437,6 @@ mod tests {
         assert!(settings.upstream.parse().is_err());
         let (r, _) = CompiledRules::compile(settings);
         assert!(r.upstream_for("example.com").is_none(), "ポートが無ければ使わない");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b""), "");
     }
 
     #[test]

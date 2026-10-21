@@ -113,6 +113,20 @@ async fn http_and_https_are_proxied_and_recorded() {
     let s = reader.detail(ids[2]).unwrap().unwrap();
     assert_eq!((s.summary.scheme.as_str(), s.summary.host.as_str()), ("https", "localhost"));
     assert_eq!(s.summary.status, Some(200));
+
+    // --- 所要時間の内訳: 最初は接続から、keep-alive で再利用した 2 件目は接続の段階なし。HTTPS は TLS あり
+    let timing = |id| reader.detail(id).unwrap().unwrap().timing.expect("measured");
+    let first = timing(ids[0]);
+    assert!(first.dns_us.is_some() && first.connect_us.is_some() && first.tls_us.is_none(), "{first:?}");
+    let reused = timing(ids[1]);
+    assert_eq!((reused.dns_us, reused.connect_us, reused.tls_us), (None, None, None), "{reused:?}");
+    let tls = timing(ids[2]);
+    assert!(tls.tls_us.is_some(), "{tls:?}");
+    for id in ids {
+        let d = reader.detail(id).unwrap().unwrap();
+        let t = d.timing.unwrap();
+        assert_eq!(t.before_send_us() + t.send_us + t.wait_us + t.receive_us, d.summary.duration_us, "内訳の合計は全体");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -357,6 +371,15 @@ async fn repeater_sends_edited_request_and_records_it() {
     let d = reader.detail(ids[0]).unwrap().unwrap();
     assert_eq!(d.summary.source, px_store::FlowSource::Repeater);
     assert_eq!((d.summary.target.as_str(), d.req_body.as_slice()), ("/r?q=1", &b"edited"[..]));
+    assert!(d.timing.is_some_and(|t| t.connect_us.is_some()), "Repeater も内訳を測る");
+
+    // Intruder として送ると、その発生元と記録した ID が返る
+    let req = px_proxy::RepeatRequest { origin, head: b"GET /i HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(), body: Vec::new(), fix_content_length: true };
+    let (flow, id) = ctx.send_recorded(req, px_store::FlowSource::Intruder).await.unwrap();
+    assert_eq!(flow.source, px_store::FlowSource::Intruder);
+    let reader = wait_count(&project, 3).await;
+    let d = reader.detail(id.expect("recorded")).unwrap().unwrap();
+    assert_eq!((d.summary.source, d.summary.target.as_str()), (px_store::FlowSource::Intruder, "/i"));
 }
 
 fn trusting(ca: &CertAuthority) -> tokio_rustls::TlsConnector {

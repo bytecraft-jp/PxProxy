@@ -40,6 +40,9 @@ impl PxApp {
             self.reset_list();
         }
         self.findings.dirty = true;
+        if self.endpoints.in_scope_only {
+            self.endpoints.reset();
+        }
     }
 
     pub(super) fn apply_settings(&mut self, settings: ProjectSettings) {

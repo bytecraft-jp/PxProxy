@@ -18,6 +18,10 @@ pxproxy-cli — GUI なしで pxproxy を使うコマンド
       案件を zip にまとめる
   pxproxy-cli import <入力.zip> <展開先フォルダ>
       zip を案件フォルダに展開する
+  pxproxy-cli har-export <案件フォルダ> <出力.har>
+      記録した通信をすべて HAR に書き出す（TLS パススルーは除く）
+  pxproxy-cli har-import <入力.har> <案件フォルダ>
+      HAR の通信を案件に追加する
   pxproxy-cli ca [-o <ファイル>]
       CA 証明書 (PEM) を表示する / ファイルに保存する
   pxproxy-cli help | --help
@@ -30,6 +34,8 @@ pub enum Command {
     Run { project: PathBuf, listen: SocketAddr, create: bool, quiet: bool },
     Export { project: PathBuf, zip: PathBuf },
     Import { zip: PathBuf, dest: PathBuf },
+    HarExport { project: PathBuf, har: PathBuf },
+    HarImport { har: PathBuf, project: PathBuf },
     Ca { out: Option<PathBuf> },
 }
 
@@ -80,6 +86,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             let dest = positional.pop().expect("2 args");
             Ok(Command::Import { zip: positional.remove(0), dest })
         }
+        "har-export" => {
+            expect(2)?;
+            let har = positional.pop().expect("2 args");
+            Ok(Command::HarExport { project: positional.remove(0), har })
+        }
+        "har-import" => {
+            expect(2)?;
+            let project = positional.pop().expect("2 args");
+            Ok(Command::HarImport { har: positional.remove(0), project })
+        }
         "ca" => {
             expect(0)?;
             Ok(Command::Ca { out })
@@ -110,6 +126,8 @@ mod tests {
         );
         assert_eq!(p(&["export", "a", "b.zip"]), Ok(Command::Export { project: "a".into(), zip: "b.zip".into() }));
         assert_eq!(p(&["import", "b.zip", "c"]), Ok(Command::Import { zip: "b.zip".into(), dest: "c".into() }));
+        assert_eq!(p(&["har-export", "a", "b.har"]), Ok(Command::HarExport { project: "a".into(), har: "b.har".into() }));
+        assert_eq!(p(&["har-import", "b.har", "a"]), Ok(Command::HarImport { har: "b.har".into(), project: "a".into() }));
         assert_eq!(p(&["ca", "-o", "ca.crt"]), Ok(Command::Ca { out: Some("ca.crt".into()) }));
         assert_eq!(p(&["run", "a", "--help"]), Ok(Command::Help));
     }

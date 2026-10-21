@@ -37,6 +37,8 @@ fn main() -> ExitCode {
         Command::Run { project, listen, create, quiet } => run(&project, listen, create, quiet),
         Command::Export { project, zip } => export(&project, &zip),
         Command::Import { zip, dest } => import(&zip, &dest),
+        Command::HarExport { project, har } => har_export(&project, &har),
+        Command::HarImport { har, project } => har_import(&har, &project),
         Command::Ca { out } => ca(out.as_deref()),
     };
     match result {
@@ -115,13 +117,11 @@ fn run(dir: &Path, listen: std::net::SocketAddr, create: bool, quiet: bool) -> R
 
 /// `200 GET https://example.com/path  12 ms  1.2K`
 fn log_line(f: &NewFlow) -> String {
-    let default_port = if f.scheme == "https" { 443 } else { 80 };
-    let host = if f.port == default_port { f.host.clone() } else { format!("{}:{}", f.host, f.port) };
+    let origin = px_store::codec::origin(&f.scheme, &f.host, f.port);
     let status = f.status.map_or_else(|| "ERR".to_string(), |s| s.to_string());
     let mut line = format!(
-        "{status:>3} {:<7} {}://{host}{}  {} ms  {}",
+        "{status:>3} {:<7} {origin}{}  {} ms  {}",
         f.method,
-        f.scheme,
         f.target,
         f.duration_us / 1000,
         human_size(f.res_body_total.map_or(f.res_body.len(), |n| n as usize))
@@ -171,6 +171,29 @@ fn import(zip: &Path, dest: &Path) -> Result<(), DynError> {
     }
     Project::extract_zip(zip, dest, &mut progress("インポート"))?;
     eprintln!("\nインポートしました: {}", dest.display());
+    Ok(())
+}
+
+fn har_export(dir: &Path, har: &Path) -> Result<(), DynError> {
+    if !dir.join(MANIFEST_FILE).exists() {
+        return Err(format!("案件がありません: {}", dir.display()).into());
+    }
+    let project = Project::open(dir, None)?;
+    let ids = project.reader()?.ids_after(0, &px_store::Filter::default())?;
+    project.close();
+    let n = Project::export_har(dir, &ids, har, &mut progress("HAR のエクスポート"))?;
+    eprintln!("\nHAR に {n} 件を書き出しました: {}", har.display());
+    Ok(())
+}
+
+fn har_import(har: &Path, dir: &Path) -> Result<(), DynError> {
+    if !dir.join(MANIFEST_FILE).exists() {
+        return Err(format!("案件がありません: {}", dir.display()).into());
+    }
+    let project = Project::open(dir, None)?;
+    let n = Project::import_har(har, &project.sink(), &mut progress("HAR のインポート"))?;
+    project.close();
+    eprintln!("\nHAR から {n} 件を取り込みました: {}", dir.display());
     Ok(())
 }
 

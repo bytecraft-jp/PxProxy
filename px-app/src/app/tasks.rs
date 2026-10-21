@@ -14,6 +14,9 @@ pub(super) enum TaskKind {
     Export { dest: PathBuf },
     /// 展開が終わったら `dest` を開く
     Import { dest: PathBuf },
+    HarExport { dest: PathBuf },
+    /// 開いている案件に取り込む
+    HarImport { src: PathBuf },
 }
 
 impl TaskKind {
@@ -21,9 +24,14 @@ impl TaskKind {
         match self {
             Self::Export { .. } => "エクスポート",
             Self::Import { .. } => "インポート",
+            Self::HarExport { .. } => "HAR のエクスポート",
+            Self::HarImport { .. } => "HAR のインポート",
         }
     }
 }
+
+/// バックグラウンド処理の本体。終わったら件数（数えない処理は 0）を返す。
+type Work = Box<dyn FnOnce(px_store::Progress<'_>) -> px_store::Result<usize> + Send>;
 
 #[derive(Default)]
 struct Shared {
@@ -35,15 +43,11 @@ struct Shared {
 pub(super) struct BgTask {
     kind: TaskKind,
     shared: Arc<Shared>,
-    handle: JoinHandle<px_store::Result<()>>,
+    handle: JoinHandle<px_store::Result<usize>>,
 }
 
 impl BgTask {
-    fn spawn(
-        kind: TaskKind,
-        egui_ctx: egui::Context,
-        work: impl FnOnce(px_store::Progress<'_>) -> px_store::Result<()> + Send + 'static,
-    ) -> std::io::Result<Self> {
+    fn spawn(kind: TaskKind, egui_ctx: egui::Context, work: Work) -> std::io::Result<Self> {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
         let handle = std::thread::Builder::new().name("px-task".into()).spawn(move || {
@@ -89,10 +93,10 @@ impl PxApp {
     fn start_task(
         &mut self,
         kind: TaskKind,
-        work: impl FnOnce(px_store::Progress<'_>) -> px_store::Result<()> + Send + 'static,
+        work: impl FnOnce(px_store::Progress<'_>) -> px_store::Result<usize> + Send + 'static,
     ) {
         let label = kind.label();
-        match BgTask::spawn(kind, self.egui_ctx.clone(), work) {
+        match BgTask::spawn(kind, self.egui_ctx.clone(), Box::new(work)) {
             Ok(t) => {
                 self.status = format!("{label}中…");
                 self.task = Some(t);
@@ -112,7 +116,7 @@ impl PxApp {
             rfd::FileDialog::new().set_title("案件をエクスポート").set_file_name(name).add_filter("zip", &["zip"]).save_file()
         {
             let d = dest.clone();
-            self.start_task(TaskKind::Export { dest }, move |p| Project::export_dir(&dir, &d, p));
+            self.start_task(TaskKind::Export { dest }, move |p| Project::export_dir(&dir, &d, p).map(|()| 0));
         }
     }
 
@@ -133,7 +137,40 @@ impl PxApp {
             return;
         }
         let d = dest.clone();
-        self.start_task(TaskKind::Import { dest }, move |p| Project::extract_zip(&zip, &d, p));
+        self.start_task(TaskKind::Import { dest }, move |p| Project::extract_zip(&zip, &d, p).map(|()| 0));
+    }
+
+    /// `ids` の通信を HAR に書き出す。
+    pub(super) fn menu_export_har(&mut self, ids: Vec<i64>) {
+        if self.task_running() {
+            return;
+        }
+        let Some(project) = &self.project else { return };
+        if ids.is_empty() {
+            self.status = "書き出す通信がありません".into();
+            return;
+        }
+        let name = format!("{}.har", project.manifest().name);
+        let dir = project.dir().to_path_buf();
+        if let Some(dest) =
+            rfd::FileDialog::new().set_title("HAR にエクスポート").set_file_name(name).add_filter("HAR", &["har", "json"]).save_file()
+        {
+            let d = dest.clone();
+            self.start_task(TaskKind::HarExport { dest }, move |p| Project::export_har(&dir, &ids, &d, p));
+        }
+    }
+
+    /// HAR の通信を開いている案件に取り込む。
+    pub(super) fn menu_import_har(&mut self) {
+        if self.task_running() {
+            return;
+        }
+        let Some(project) = &self.project else { return };
+        let Some(src) = rfd::FileDialog::new().set_title("HAR を選択").add_filter("HAR", &["har", "json"]).pick_file() else {
+            return;
+        };
+        let (sink, s) = (project.sink(), src.clone());
+        self.start_task(TaskKind::HarImport { src }, move |p| Project::import_har(&s, &sink, p));
     }
 
     /// 終わったタスクの後始末。毎フレーム呼ぶ。
@@ -145,8 +182,12 @@ impl PxApp {
         let label = kind.label();
         let result = handle.join().unwrap_or_else(|_| Err(StoreError::Invalid("内部エラーで終了しました".into())));
         match (kind, result) {
-            (TaskKind::Export { dest }, Ok(())) => self.status = format!("エクスポートしました: {}", dest.display()),
-            (TaskKind::Import { dest }, Ok(())) => self.open_dir(dest),
+            (TaskKind::Export { dest }, Ok(_)) => self.status = format!("エクスポートしました: {}", dest.display()),
+            (TaskKind::Import { dest }, Ok(_)) => self.open_dir(dest),
+            (TaskKind::HarExport { dest }, Ok(n)) => self.status = format!("HAR に {n} 件を書き出しました: {}", dest.display()),
+            (TaskKind::HarImport { src }, Ok(n)) => {
+                self.status = format!("HAR から {n} 件を取り込みました（備考に「HAR」と表示します）: {}", src.display());
+            }
             (_, Err(StoreError::Cancelled)) => self.status = format!("{label}を中止しました"),
             (_, Err(e)) => self.status = format!("{label}失敗: {e}"),
         }

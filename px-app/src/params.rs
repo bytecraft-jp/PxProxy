@@ -251,7 +251,7 @@ fn strict_decode(s: &str) -> Option<String> {
     if !valid {
         return None;
     }
-    String::from_utf8(codec::url_decode(s)).ok()
+    String::from_utf8(codec::url_decode(s.as_bytes())).ok()
 }
 
 /// 表で入力した文字列を、テキストに書き込む形にする。`raw` は表に生の値で出していたか。
@@ -263,7 +263,7 @@ pub fn encode(kind: Kind, field: Field, s: &str, enc: Encoding, raw: bool) -> St
         Kind::Cookie => escape(s, |c| matches!(c, b';' | b'\r' | b'\n') || name && c == b'='),
         // デコードできずに生の値で見せていたものは、見たとおりに書く
         _ if raw => s.to_owned(),
-        _ if enc == Encoding::All => codec::url_encode(s, false),
+        _ if enc == Encoding::All => codec::url_encode(s.as_bytes(), false),
         _ => escape(s, |c| matches!(c, b'%' | b'&' | b'#' | b'+' | b' ') || !(0x20..0x7f).contains(&c) || name && c == b'='),
     }
 }
