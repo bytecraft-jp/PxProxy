@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 
 use super::detail::{EditTarget, ViewMode, image_view, selection_menu, show_keeping_selection};
 use super::intercept_tab::split_head_body;
+use super::params_panel::params_ui;
 use super::split;
 use super::style::{RED, status_color};
 use super::{PxApp, Tab};
@@ -351,6 +352,8 @@ impl PxApp {
                 send = true;
             }
             ui.checkbox(&mut tab.fix_content_length, "Content-Length を自動更新");
+            ui.toggle_value(&mut self.params.open, "パラメータ表")
+                .on_hover_text("Query・Cookie・form の Body を表で編集する（入力した値はエンコードして書き込みます）");
             if ui.button("デコード…").on_hover_text("選択中のテキストをエンコード / デコード（右クリックからも）").clicked() {
                 open_codec_now = true;
             }
@@ -383,6 +386,7 @@ impl PxApp {
         };
         let waiting = tab.pending.is_some() && tab.cursor + 1 == n;
         let selection = &mut self.selection;
+        let params = &mut self.params;
         let mut open_codec = false;
         split::columns(ui, "repeater", |cols| {
             cols[0].strong("Request");
@@ -391,6 +395,11 @@ impl PxApp {
                     RichText::new(format!("Body はバイナリ（{} bytes）のため編集できません。そのまま送ります", b.len()))
                         .color(Color32::GRAY),
                 );
+            }
+            if params.open {
+                egui::Panel::bottom("repeater_params").resizable(true).default_size(240.0).min_size(80.0).show(&mut cols[0], |ui| {
+                    open_codec |= params_ui(ui, &mut tab.text, EditTarget::Repeater(tab.id), params, selection).open_codec;
+                });
             }
             egui::ScrollArea::both().id_salt(("repeater_req", tab.id)).auto_shrink(false).show(&mut cols[0], |ui| {
                 let edit = egui::TextEdit::multiline(&mut tab.text)

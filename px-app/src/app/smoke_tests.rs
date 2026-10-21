@@ -5,6 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use px_store::{Filter, FlowSource, Highlight, NewFlow, Project, SiteFilter, WsMessage};
 
+use super::intercept_tab::Editor;
 use super::sitemap_tab::SiteView;
 use super::{PxApp, Tab};
 
@@ -177,6 +178,38 @@ fn every_tab_renders_recorded_traffic() {
     drag(&mut h, at, at - egui::vec2(200.0, 0.0));
     let moved = before - b_left(&h);
     assert!((190.0..=210.0).contains(&moved), "B が {moved} だけ左へ動く");
+
+    // Repeater: 編集欄の下に Query・Cookie の表が出る
+    h.state_mut().send_to_repeater(2);
+    h.run_steps(3);
+    assert_eq!(h.state().tab, Tab::Repeater);
+    assert!(has_label(&h, "パラメータ表") && has_label(&h, "Cookie"));
+    assert!(h.query_all_by_value("x").next().is_some(), "Query の名前");
+
+    // Intercept: 止めたリクエストの横にも表が出る
+    let head = b"GET /s?q=1 HTTP/1.1\r\nHost: example.com\r\nCookie: sid=abc\r\n\r\n".to_vec();
+    let held = std::sync::Arc::new(px_proxy::Held {
+        id: 1,
+        direction: px_proxy::Direction::Request,
+        scheme: "https",
+        host: "example.com".into(),
+        port: 443,
+        method: "GET".into(),
+        target: "/s?q=1".into(),
+        status: None,
+        head,
+        body: Vec::new(),
+    });
+    let app = h.state_mut();
+    app.intercept.version = app.ctx.interceptor().version();
+    app.intercept.checked = std::time::Instant::now();
+    app.intercept.editors.insert(1, Editor::new(&held));
+    app.intercept.held = vec![held];
+    app.intercept.selected = Some(1);
+    app.tab = Tab::Intercept;
+    h.run_steps(3);
+    assert!(h.query_all_by_value("sid").next().is_some(), "Cookie の名前");
+    h.state_mut().intercept = Default::default();
 
     // 検出
     h.state_mut().tab = Tab::Findings;

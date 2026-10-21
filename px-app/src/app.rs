@@ -7,6 +7,7 @@ mod intercept_tab;
 mod layout;
 mod list;
 mod mock_tab;
+mod params_panel;
 mod prefs;
 mod project;
 mod repeater_tab;
@@ -35,6 +36,7 @@ use detail::{CodecWindow, Detail, Search, Selection, ViewMode};
 use findings_tab::Findings;
 use history_tab::HistoryState;
 use intercept_tab::InterceptState;
+use params_panel::ParamsPanel;
 use prefs::UiPrefs;
 use project::{NewProjectForm, load_recent};
 use repeater_tab::Repeater;
@@ -92,6 +94,8 @@ pub struct PxApp {
     /// 詳細ペインで最後に選択したテキスト（デコード窓の入力に使う）
     selection: Option<Selection>,
     codec: CodecWindow,
+    /// Repeater / Intercept のパラメータの表
+    params: ParamsPanel,
     /// 実行中のバックグラウンド処理（エクスポート / インポート）
     task: Option<BgTask>,
 
@@ -137,6 +141,7 @@ impl PxApp {
             search: Search::default(),
             selection: None,
             codec: CodecWindow::default(),
+            params: ParamsPanel::default(),
             task: None,
             tab: Tab::History,
             settings: ProjectSettings::default(),

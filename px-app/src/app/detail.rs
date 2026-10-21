@@ -214,7 +214,7 @@ impl Search {
 type CodecResults = (String, Vec<(&'static str, Option<Output>)>, Vec<(&'static str, String)>);
 
 /// 書き戻しのできる（編集可能な）エディタ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum EditTarget {
     /// Intercept で停止中のメッセージ（Held の id）
     Held(u64),

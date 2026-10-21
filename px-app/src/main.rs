@@ -7,6 +7,7 @@ mod diff;
 mod fonts;
 mod graphql;
 mod highlight;
+mod params;
 mod protobuf;
 mod view;
 

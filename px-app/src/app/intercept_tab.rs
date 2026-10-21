@@ -8,6 +8,7 @@ use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText};
 use px_proxy::{Decision, Direction, Held, Origin};
 
 use super::detail::{EditTarget, selection_menu, show_keeping_selection};
+use super::params_panel::params_ui;
 use super::repeater_tab::SEND_TO_REPEATER_KEY;
 use super::style::{GREEN, RED, yellow};
 use super::{PxApp, Tab};
@@ -244,6 +245,8 @@ impl PxApp {
             {
                 if h.direction == Direction::Request {
                     ui.checkbox(&mut editor.intercept_response, "このレスポンスも止める");
+                    ui.toggle_value(&mut self.params.open, "パラメータ表")
+                        .on_hover_text("Query・Cookie・form の Body を表で編集する（入力した値はエンコードして書き込みます）");
                     to_repeater = ui
                         .button("Repeater に送る")
                         .on_hover_text("編集中の内容で Repeater タブを開きます（Ctrl+R）。停止中のリクエストはそのまま残ります")
@@ -318,6 +321,17 @@ impl PxApp {
                 ui.label(
                     RichText::new(format!("[バイナリ Body {} bytes — 編集不可、そのまま送信します]", b.len())).color(RED),
                 );
+            }
+            if h.direction == Direction::Request && self.params.open {
+                egui::Panel::right("held_params").resizable(true).default_size(420.0).min_size(220.0).show(ui, |ui| {
+                    let out = params_ui(ui, &mut editor.text, EditTarget::Held(h.id), &mut self.params, &mut self.selection);
+                    if out.changed {
+                        editor.error = None;
+                    }
+                    if out.open_codec {
+                        self.codec.open_with(self.selection.as_ref());
+                    }
+                });
             }
             egui::ScrollArea::both().auto_shrink(false).id_salt(("held", h.id)).show(ui, |ui| {
                 let edit = egui::TextEdit::multiline(&mut editor.text)
