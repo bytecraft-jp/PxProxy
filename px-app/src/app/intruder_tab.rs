@@ -24,12 +24,24 @@ struct PayloadSet {
     text: String,
     include_empty: bool,
     url_encode: bool,
+    /// `#` で始まる行（前後の空白は無視）と空白だけの行を送らない
+    skip_comments: bool,
 }
 
 impl PayloadSet {
+    /// 実際に送る行。`skip_comments` が true なら、コメント行と空行を除く。
+    fn lines(&self) -> impl Iterator<Item = &str> {
+        self.text.lines().filter(move |line| {
+            if !self.skip_comments {
+                return true;
+            }
+            let t = line.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+    }
+
     fn values(&self) -> Vec<String> {
         let mut values: Vec<String> = self
-            .text
             .lines()
             .map(|s| {
                 if self.url_encode {
@@ -46,8 +58,8 @@ impl PayloadSet {
     }
 
     fn len(&self) -> usize {
-        let n = self.text.lines().count();
-        n + usize::from(self.include_empty && !self.text.lines().any(str::is_empty))
+        let n = self.lines().count();
+        n + usize::from(self.include_empty && !self.lines().any(str::is_empty))
     }
 }
 
@@ -761,7 +773,14 @@ fn payloads_ui(ui: &mut egui::Ui, c: &mut Config, selected: &mut usize, error: &
         });
         ui.checkbox(&mut set.include_empty, "空の値を含める");
         ui.checkbox(&mut set.url_encode, "挿入前に URL エンコードする");
-        ui.label(RichText::new("空行は空の値として扱います。末尾の改行は件数に含めません。").weak());
+        ui.checkbox(&mut set.skip_comments, "# で始まる行と空行を無視する")
+            .on_hover_text("チェックリストなどのコメント・区切りの空行を送りません（前後の空白は無視して判定）");
+        let hint = if set.skip_comments {
+            "# で始まる行と空行は送りません。末尾の改行は件数に含めません。"
+        } else {
+            "空行は空の値として扱います。末尾の改行は件数に含めません。"
+        };
+        ui.label(RichText::new(hint).weak());
         egui::ScrollArea::both()
             .id_salt(("intruder_payload_values", *selected))
             .auto_shrink(false)
@@ -796,6 +815,24 @@ mod tests {
     }
 
     #[test]
+    fn skip_comments_drops_comment_and_blank_lines() {
+        let text = "# section\n/.env\n\n  # indented\n/config\n   \n".to_string();
+        let plain = PayloadSet { text: text.clone(), ..Default::default() };
+        // 既定ではコメント行・空行もそのまま
+        assert_eq!(plain.values(), ["# section", "/.env", "", "  # indented", "/config", "   "]);
+        assert_eq!(plain.len(), 6);
+
+        let skip = PayloadSet { text, skip_comments: true, ..Default::default() };
+        assert_eq!(skip.values(), ["/.env", "/config"]);
+        assert_eq!(skip.len(), 2);
+
+        // 空の値を含める場合は 1 件だけ足す
+        let skip_empty = PayloadSet { skip_comments: true, include_empty: true, ..skip };
+        assert_eq!(skip_empty.values(), ["/.env", "/config", ""]);
+        assert_eq!(skip_empty.len(), 3);
+    }
+
+    #[test]
     fn selection_handles_unicode_and_rejects_overlapping_markers() {
         let mut text = "あいう".to_string();
         mark_selection(&mut text, 1..2).unwrap();
@@ -811,6 +848,7 @@ mod tests {
             text: "a b\r\n\nあ\n".into(),
             url_encode: true,
             include_empty: true,
+            ..Default::default()
         };
         assert_eq!(set.values(), ["a%20b", "", "%E3%81%82"]);
         assert_eq!(set.len(), 3);

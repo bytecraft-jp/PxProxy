@@ -1,5 +1,6 @@
 //! 検出タブ: パッシブチェックの結果を、チェックの種類とホストでまとめて表示する。
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use egui::{Align, Layout, RichText};
@@ -23,6 +24,8 @@ pub(super) struct Findings {
     /// 選んだ (チェック, ホスト)
     selected: Option<(String, String)>,
     items: Vec<Finding>,
+    /// この detail の検出だけを表示する
+    filter: Option<String>,
     /// パッシブチェックの進み具合 (調べ終えた数, 全体)
     progress: (i64, i64),
 }
@@ -119,6 +122,7 @@ impl PxApp {
         if let Some(sel) = select {
             f.selected = Some(sel);
             f.items.clear();
+            f.filter = None;
             f.dirty = true;
             f.loaded_at = None;
         }
@@ -148,6 +152,20 @@ impl PxApp {
         if let Some(c) = check {
             ui.label(c.description);
         }
+        if check_id == "tech" {
+            ui.add_space(4.0);
+            self.tech_reasons(ui);
+        }
+        if let Some(detail) = &self.findings.filter {
+            let mut clear = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("絞り込み: {detail}")).strong());
+                clear = ui.small_button("解除").clicked();
+            });
+            if clear {
+                self.findings.filter = None;
+            }
+        }
         ui.add_space(4.0);
 
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
@@ -157,6 +175,8 @@ impl PxApp {
         let mut to_comparer = None;
         let mut to_copy: Option<(i64, CopyAs)> = None;
         let items = &self.findings.items;
+        let filter = self.findings.filter.as_ref();
+        let shown: Vec<&Finding> = items.iter().filter(|f| filter.is_none_or(|d| f.detail == *d)).collect();
         let reader = self.reader.as_ref();
         let cache = &mut self.history.cache;
         let selected = self.selected;
@@ -180,8 +200,8 @@ impl PxApp {
                 }
             })
             .body(|body| {
-                body.rows(row_h, items.len(), |mut row| {
-                    let f = &items[row.index()];
+                body.rows(row_h, shown.len(), |mut row| {
+                    let f = shown[row.index()];
                     if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(f.flow_id)
                         && let Some(s) = reader.and_then(|r| r.summary(f.flow_id).ok().flatten())
                     {
@@ -240,6 +260,71 @@ impl PxApp {
         }
         if let Some((id, what)) = to_copy {
             self.copy_request(id, what);
+        }
+    }
+
+    /// 「使われている技術」: 技術ごとに、判定した理由と通信の数を並べる。理由を選ぶとその通信に絞り込む。
+    fn tech_reasons(&mut self, ui: &mut egui::Ui) {
+        /// (技術名, 通信の数, [(理由, detail, 通信の数)])
+        type Tech<'a> = (&'a str, usize, Vec<(&'a str, &'a str, usize)>);
+        let f = &self.findings;
+        let mut techs: Vec<Tech<'_>> = Vec::new();
+        let mut flows: HashSet<(&str, i64)> = HashSet::new();
+        // detail は「技術名（理由）」
+        for item in &f.items {
+            let (name, reason) = item
+                .detail
+                .split_once('（')
+                .map_or((item.detail.as_str(), ""), |(n, r)| (n, r.strip_suffix('）').unwrap_or(r)));
+            let i = techs.iter().position(|t| t.0 == name).unwrap_or_else(|| {
+                techs.push((name, 0, Vec::new()));
+                techs.len() - 1
+            });
+            let t = &mut techs[i];
+            // 1 つの通信に同じ技術の理由が複数あっても、技術の数は 1 回
+            if flows.insert((name, item.flow_id)) {
+                t.1 += 1;
+            }
+            match t.2.iter_mut().find(|r| r.1 == item.detail) {
+                Some(r) => r.2 += 1,
+                None => t.2.push((reason, &item.detail, 1)),
+            }
+        }
+        techs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        for t in &mut techs {
+            t.2.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
+        }
+
+        let mut toggle = None;
+        egui::ScrollArea::vertical()
+            .id_salt("tech_reasons")
+            .max_height(ui.available_height() * 0.4)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Grid::new("tech_reasons_grid").num_columns(3).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                    ui.strong("技術");
+                    ui.strong("判定理由");
+                    ui.strong("件数");
+                    ui.end_row();
+                    for (name, n, reasons) in &techs {
+                        for (i, (reason, detail, count)) in reasons.iter().enumerate() {
+                            if i == 0 {
+                                ui.label(RichText::new(*name).strong()).on_hover_text(format!("{n} 件の通信"));
+                            } else {
+                                ui.label("");
+                            }
+                            let on = f.filter.as_deref() == Some(*detail);
+                            if ui.selectable_label(on, RichText::new(*reason).monospace()).on_hover_text("この理由の通信だけを表示").clicked() {
+                                toggle = Some((!on).then(|| detail.to_string()));
+                            }
+                            ui.label(count.to_string());
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+        if let Some(filter) = toggle {
+            self.findings.filter = filter;
         }
     }
 }
