@@ -50,7 +50,7 @@ pub(super) fn is_plain_file(path: &str) -> bool {
 }
 
 /// 本文を調べる。
-pub(super) fn scan(c: &Ctx<'_>, res: &Response<'_>, body: &str, found: &mut Found) {
+pub(super) fn scan(ctx: &Ctx<'_>, res: &Response<'_>, body: &str, found: &mut Found) {
     for (kind, re) in SECRET_RES.iter() {
         if let Some(m) = re.find(body) {
             found.add(SECRET_EXPOSED, format!("{kind}: {}", mask(m.as_str())));
@@ -60,13 +60,13 @@ pub(super) fn scan(c: &Ctx<'_>, res: &Response<'_>, body: &str, found: &mut Foun
         found.add(API_KEY_EXPOSED, format!("Google の API キー: {}", mask(m.as_str())));
     }
 
-    let path = c.path;
+    let path = ctx.path;
     let mut file = |kind: &str| found.add(EXPOSED_FILE, format!("{path}（{kind}）"));
-    if res.ok {
+    if res.is_ok {
         if body.contains("[core]") && body.contains("repositoryformatversion") {
             file(".git の設定");
         }
-        if !res.html && ENV_RE.is_match(body) {
+        if !res.is_html && ENV_RE.is_match(body) {
             file(".env");
         }
         if body.contains("<title>phpinfo()</title>") || (body.contains("phpinfo()") && body.contains("PHP Version")) {
@@ -75,7 +75,7 @@ pub(super) fn scan(c: &Ctx<'_>, res: &Response<'_>, body: &str, found: &mut Foun
         if body.contains("Apache Server Status for") {
             file("Apache の server-status");
         }
-        if res.ct.contains("json") {
+        if res.content_type.contains("json") {
             if body.contains("\"activeProfiles\"") && body.contains("\"propertySources\"") {
                 file("Spring Boot Actuator の env");
             } else if path.ends_with("/actuator") && body.contains("\"_links\"") {

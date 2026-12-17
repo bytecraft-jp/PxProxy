@@ -1,14 +1,15 @@
 //! 使われている技術（サーバ・言語・フレームワーク・CMS など）の推測
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Ctx, Found, Response, TECH, floor_char_boundary, truncate};
-use crate::decode::headers;
+use super::{Ctx, Found, Response, TECH, ellipsize};
+use crate::text::floor_char_boundary;
 
 /// 使われている技術を推測する手掛かりの場所
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Clue {
     /// レスポンスヘッダの値
     Header(&'static str),
@@ -245,37 +246,57 @@ static TECH_RES: LazyLock<Vec<(&'static str, Clue, Regex)>> = LazyLock::new(|| {
     TECH_RULES.iter().map(|&(name, clue, re)| (name, clue, Regex::new(&format!("(?i){re}")).expect("valid regex"))).collect()
 });
 
+static HEADER_CLUES: LazyLock<HashMap<&'static str, Clue>> = LazyLock::new(|| {
+    BY_CLUE
+        .keys()
+        .filter_map(|&clue| match clue {
+            Clue::Header(n) => Some((n, clue)),
+            _ => None,
+        })
+        .collect()
+});
+
+static BY_CLUE: LazyLock<HashMap<Clue, Vec<usize>>> = LazyLock::new(|| {
+    let mut index = HashMap::<_, Vec<_>>::new();
+    for (i, &(_, clue, _)) in TECH_RULES.iter().enumerate() {
+        index.entry(clue).or_default().push(i);
+    }
+    index
+});
+
+// キャプチャが必要な規則だけ個別に再照合する。セットが大きすぎる場合は従来の照合を使う。
+static HTML_SET: LazyLock<Option<regex::RegexSet>> = LazyLock::new(|| {
+    regex::RegexSetBuilder::new(BY_CLUE[&Clue::Html].iter().map(|&i| TECH_RULES[i].2)).case_insensitive(true).build().ok()
+});
+
 /// 技術を探す HTML の上限
 const MAX_TECH_HTML: usize = 512 * 1024;
 
 impl Found {
     /// レスポンスヘッダ・Set-Cookie の Cookie 名・パスから技術を探す。
-    pub(super) fn techs_in_head(&mut self, c: &Ctx<'_>, res: &Response<'_>) {
+    pub(super) fn detect_techs_in_head(&mut self, ctx: &Ctx<'_>, res: &Response<'_>) {
         let mut inputs = Vec::new();
-        let mut names: Vec<&str> = Vec::new();
-        for &(_, clue, _) in TECH_RULES {
-            if let Clue::Header(n) = clue
-                && !names.contains(&n)
-            {
-                names.push(n);
-                inputs.extend(headers(&res.head, n).map(|v| (clue, v)));
+        for line in res.head.lines().skip(1) {
+            let Some((key, value)) = line.split_once(':') else { continue };
+            let key = key.trim();
+            if key.eq_ignore_ascii_case("set-cookie") {
+                let pair = value.split(';').next().unwrap_or("").trim();
+                if let Some((name, _)) = pair.split_once('=') {
+                    inputs.push((Clue::Cookie, name.trim()));
+                    inputs.push((Clue::CookieValue, pair));
+                }
+            } else if let Some(clue) = HEADER_CLUES.get(key.to_ascii_lowercase().as_str()) {
+                inputs.push((*clue, value.trim()));
             }
         }
-        for cookie in headers(&res.head, "set-cookie") {
-            let pair = cookie.split(';').next().unwrap_or("").trim();
-            if let Some((name, _)) = pair.split_once('=') {
-                inputs.push((Clue::Cookie, name.trim()));
-                inputs.push((Clue::CookieValue, pair));
-            }
-        }
-        if res.ok {
-            inputs.push((Clue::Path, c.path));
+        if res.is_ok {
+            inputs.push((Clue::Path, ctx.path));
         }
         self.match_techs(&inputs);
     }
 
     /// HTML の本文（先頭 `MAX_TECH_HTML` まで）から技術を探す。
-    pub(super) fn techs_in_html(&mut self, body: &str) {
+    pub(super) fn detect_techs_in_html(&mut self, body: &str) {
         self.match_techs(&[(Clue::Html, &body[..floor_char_boundary(body, body.len().min(MAX_TECH_HTML))])]);
     }
 
@@ -285,44 +306,55 @@ impl Found {
     fn match_techs(&mut self, inputs: &[(Clue, &str)]) {
         // 技術名のある規則が当たった入力（Html は本文全体なので数えない）
         let mut matched: Vec<(Clue, &str)> = Vec::new();
-        for generic in [false, true] {
-            for (name, clue, re) in TECH_RES.iter().filter(|(n, _, _)| n.is_empty() == generic) {
-                for &(at, text) in inputs.iter().filter(|(c, _)| c == clue) {
-                    let Some(caps) = re.captures(text) else { continue };
-                    let tech = if generic {
-                        // 技術名のある規則が当たった値（X-Powered-By: PHP/8.1.2 など）は重ねて出さない
-                        let captured = caps.get(1).map_or("", |m| m.as_str().trim());
-                        if captured.is_empty() || matched.contains(&(at, text)) {
-                            continue;
-                        }
-                        self.tech_name_for(captured)
-                    } else {
-                        if at != Clue::Html {
-                            matched.push((at, text));
-                        }
-                        name.to_string()
-                    };
-                    let reason = match at {
-                        // CSP のように長い値は、当たった所だけ
-                        Clue::Header(n) if text.len() > 80 && !caps[0].is_empty() => format!("{n}: …{}…", &caps[0]),
-                        Clue::Header(n) => format!("{n}: {text}"),
-                        Clue::Cookie => format!("Set-Cookie: {text}"),
-                        Clue::CookieValue => {
-                            let (name, value) = text.split_once('=').unwrap_or((text, ""));
-                            let head: String = value.trim().chars().take(12).collect();
-                            format!("Set-Cookie: {} の値（{head}…）", name.trim())
-                        }
-                        Clue::Path => text.to_string(),
-                        Clue::Html => {
-                            let m = caps[0].split_whitespace().collect::<Vec<_>>().join(" ");
-                            format!("HTML: {}", truncate(&m, 60))
-                        }
-                    };
-                    self.add(TECH, format!("{tech}（{reason}）"));
-                    if !self.seen_techs.contains(&tech) {
-                        self.seen_techs.push(tech);
-                    }
+        let mut candidates = Vec::new();
+        for &(at, text) in inputs {
+            let Some(indices) = BY_CLUE.get(&at) else { continue };
+            if at == Clue::Html
+                && let Some(set) = HTML_SET.as_ref()
+            {
+                candidates.extend(set.matches(text).iter().map(|i| (indices[i], text)));
+            } else {
+                candidates.extend(indices.iter().map(|&i| (i, text)));
+            }
+        }
+        // 規則順、同一規則なら受信順を保つ。汎用規則は最後に処理する。
+        candidates.sort_by_key(|&(i, _)| (TECH_RULES[i].0.is_empty(), i));
+        for (i, text) in candidates {
+            let (name, at, ref re) = TECH_RES[i];
+            let generic = name.is_empty();
+            let Some(caps) = re.captures(text) else { continue };
+            let tech = if generic {
+                // 技術名のある規則が当たった値（X-Powered-By: PHP/8.1.2 など）は重ねて出さない
+                let captured = caps.get(1).map_or("", |m| m.as_str().trim());
+                if captured.is_empty() || matched.contains(&(at, text)) {
+                    continue;
                 }
+                self.tech_name_for(captured)
+            } else {
+                if at != Clue::Html {
+                    matched.push((at, text));
+                }
+                name.to_string()
+            };
+            let reason = match at {
+                // CSP のように長い値は、当たった所だけ
+                Clue::Header(n) if text.len() > 80 && !caps[0].is_empty() => format!("{n}: …{}…", &caps[0]),
+                Clue::Header(n) => format!("{n}: {text}"),
+                Clue::Cookie => format!("Set-Cookie: {text}"),
+                Clue::CookieValue => {
+                    let (name, value) = text.split_once('=').unwrap_or((text, ""));
+                    let head: String = value.trim().chars().take(12).collect();
+                    format!("Set-Cookie: {} の値（{head}…）", name.trim())
+                }
+                Clue::Path => text.to_string(),
+                Clue::Html => {
+                    let m = caps[0].split_whitespace().collect::<Vec<_>>().join(" ");
+                    format!("HTML: {}", ellipsize(&m, 60))
+                }
+            };
+            self.add(TECH, format!("{tech}（{reason}）"));
+            if !self.seen_techs.contains(&tech) {
+                self.seen_techs.push(tech);
             }
         }
     }

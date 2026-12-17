@@ -9,11 +9,13 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::codec::{authority, base64_decode, base64_encode, origin, url_decode};
-use crate::decode::{decode_content, header, headers};
+use crate::codec::{base64_decode, base64_encode, url_decode};
+use crate::content_encoding::decode_content;
+use crate::headers::{header_value, header_values};
 use crate::model::{FlowDetail, FlowSource, NewFlow, Timing};
 use crate::project::Progress;
 use crate::reader::Reader;
+use crate::url::{authority, origin};
 use crate::writer::FlowSink;
 use crate::{Result, StoreError};
 
@@ -38,7 +40,13 @@ pub(crate) fn write(reader: &Reader, ids: &[i64], out: impl Write, progress: Pro
         if written > 0 {
             out.write_all(b",")?;
         }
-        serde_json::to_writer(&mut out, &entry(&d)).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let mut value = entry(&d);
+        if d.summary.source == FlowSource::Import {
+            let [req,res] = reader.har_http2(*id)?;
+            if req { value["request"]["httpVersion"] = json!("HTTP/2"); }
+            if res { value["response"]["httpVersion"] = json!("HTTP/2"); }
+        }
+        serde_json::to_writer(&mut out, &value).map_err(|e| StoreError::Invalid(e.to_string()))?;
         written += 1;
     }
     out.write_all(b"]}}")?;
@@ -61,13 +69,14 @@ pub(crate) fn import(src: &[u8], sink: &FlowSink, progress: Progress<'_>) -> Res
             return Err(StoreError::Cancelled);
         }
         if let Some(f) = flow_from_entry(e) {
-            flows.push(f);
+            let h2 = |side: &str| matches!(str_of(&e[side],"httpVersion").to_ascii_lowercase().as_str(),"http/2" | "http/2.0" | "h2");
+            flows.push((f, u8::from(h2("request")) | (u8::from(h2("response")) << 1)));
         }
     }
-    flows.sort_by_key(|(f, _)| f.started_at_us);
+    flows.sort_by_key(|((f, _),_)| f.started_at_us);
     let n = flows.len();
-    for (flow, note) in flows {
-        let id = sink.submit(flow);
+    for ((flow, note), h2) in flows {
+        let id = sink.submit_with_protocol(flow, h2);
         if let Some(note) = note {
             sink.set_note(id, &note);
         }
@@ -94,7 +103,7 @@ fn entry(d: &FlowDetail) -> Value {
         "bodySize": s.req_body_len,
     });
     if !d.req_body.is_empty() {
-        let mime = header(&req_head, "content-type").unwrap_or("").to_string();
+        let mime = header_value(&req_head, "content-type").unwrap_or("").to_string();
         let mut post = Map::new();
         post.insert("mimeType".into(), mime.into());
         match std::str::from_utf8(&d.req_body) {
@@ -113,7 +122,7 @@ fn entry(d: &FlowDetail) -> Value {
         Some(h) => {
             let head = String::from_utf8_lossy(h);
             let (version, status, reason) = start_line(&head);
-            let encoding = header(&head, "content-encoding").unwrap_or_default().to_ascii_lowercase();
+            let encoding = header_value(&head, "content-encoding").unwrap_or_default().to_ascii_lowercase();
             let decoded = decode_content(&encoding, &d.res_body).ok().flatten();
             let body = decoded.as_deref().unwrap_or(&d.res_body);
             let mut content = Map::new();
@@ -121,7 +130,7 @@ fn entry(d: &FlowDetail) -> Value {
             if decoded.is_some() {
                 content.insert("compression".into(), (body.len() as i64 - d.res_body.len() as i64).into());
             }
-            content.insert("mimeType".into(), header(&head, "content-type").unwrap_or("").into());
+            content.insert("mimeType".into(), header_value(&head, "content-type").unwrap_or("").into());
             if !body.is_empty() {
                 match std::str::from_utf8(body) {
                     Ok(t) => {
@@ -140,7 +149,7 @@ fn entry(d: &FlowDetail) -> Value {
                 "cookies": response_cookies(&head),
                 "headers": header_list(&head),
                 "content": content,
-                "redirectURL": header(&head, "location").unwrap_or(""),
+                "redirectURL": header_value(&head, "location").unwrap_or(""),
                 "headersSize": h.len(),
                 "bodySize": s.res_body_len,
             })
@@ -189,6 +198,7 @@ fn source_name(s: FlowSource) -> &'static str {
         FlowSource::Tunnel => "tunnel",
         FlowSource::Mock => "mock",
         FlowSource::Import => "import",
+        FlowSource::AccessCheck => "access-check",
     }
 }
 
@@ -247,7 +257,7 @@ fn header_list(head: &str) -> Value {
 }
 
 fn request_cookies(head: &str) -> Value {
-    headers(head, "cookie")
+    header_values(head, "cookie")
         .flat_map(|v| v.split(';'))
         .filter_map(|c| {
             let c = c.trim();
@@ -261,7 +271,7 @@ fn request_cookies(head: &str) -> Value {
 }
 
 fn response_cookies(head: &str) -> Value {
-    headers(head, "set-cookie")
+    header_values(head, "set-cookie")
         .map(|v| {
             let mut attrs = v.split(';');
             let first = attrs.next().unwrap_or("").trim();

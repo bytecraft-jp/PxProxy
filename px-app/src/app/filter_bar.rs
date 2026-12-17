@@ -3,11 +3,11 @@
 
 use egui::RichText;
 use px_store::{
-    ALL_COLORS, ALL_KINDS, ALL_METHODS, ALL_STATUS, Filter, FlowKind, Highlight, MethodClass, NO_COLOR, SearchIn,
+    ALL_COLORS, ALL_KINDS, ALL_METHODS, ALL_STATUS, Filter, FlowKind, RowColor, MethodClass, NO_COLOR, SearchIn,
     StatusClass,
 };
 
-use super::style::{RED, chip, highlight_color};
+use super::style::{RED, chip, row_display_color};
 use super::PxApp;
 
 /// 数値の条件の入力欄（空欄は指定なし）。`Filter` には解釈した値を入れる。
@@ -19,9 +19,22 @@ pub(super) struct FilterForm {
     len_max: String,
     ms_min: String,
     ms_max: String,
+    checked: Option<(String, bool, px_store::ContentQuery)>,
+    error: Option<String>,
 }
 
 impl FilterForm {
+    // 正規表現のコンパイルは入力が変わったときだけ行う。
+    pub(super) fn error(&mut self, filter: &Filter) -> Option<&str> {
+        if !self.checked.as_ref().is_some_and(|(text, regex, content)| {
+            *text == filter.text && *regex == filter.text_regex && *content == filter.content
+        }) {
+            self.checked = Some((filter.text.clone(), filter.text_regex, filter.content.clone()));
+            self.error = filter.error();
+        }
+        self.error.as_deref()
+    }
+
     /// 入力欄を空にする（開閉の状態は残す）。
     fn clear(&mut self) {
         *self = Self { expanded: self.expanded, ..Self::default() };
@@ -80,9 +93,9 @@ fn amount_input(ui: &mut egui::Ui, text: &mut String, units: bool, hint: &str) {
 }
 
 /// 色で絞り込むボタン（■ を色で塗る）。
-fn color_chip(ui: &mut egui::Ui, mask: &mut u32, h: Highlight) {
+fn color_chip(ui: &mut egui::Ui, mask: &mut u32, h: RowColor) {
     let mut on = *mask & h.bit() != 0;
-    let text = RichText::new("■").color(highlight_color(h));
+    let text = RichText::new("■").color(row_display_color(h));
     if ui.toggle_value(&mut on, text).on_hover_text(h.label()).changed() {
         *mask ^= h.bit();
     }
@@ -177,7 +190,7 @@ impl PxApp {
                 ui.separator();
                 ui.label("色");
                 chip(ui, &mut f.colors, NO_COLOR, "なし");
-                for h in Highlight::ALL {
+                for h in RowColor::ALL {
                     color_chip(ui, &mut f.colors, h);
                 }
             });
@@ -185,7 +198,7 @@ impl PxApp {
         let amount = |s: &str, units| parse_amount(s, units).ok().flatten();
         f.length = (amount(&form.len_min, true), amount(&form.len_max, true));
         f.duration_ms = (amount(&form.ms_min, false), amount(&form.ms_max, false));
-        if let Some(e) = f.error() {
+        if let Some(e) = form.error(&f) {
             ui.colored_label(RED, format!("{e}（直す前の条件で表示しています）"));
         }
         self.history.filter = f;

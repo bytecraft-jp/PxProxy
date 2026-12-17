@@ -8,6 +8,11 @@ name = "pxproxy"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = "1.8"
+regex = "1"
+encoding_rs = "0.8"
+protox = "0.9"
+prost-reflect = { version = "0.16", features = ["serde"] }
 brotli-decompressor = "6.0.1"
 eframe = { version = "0.36.2", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
 egui = "0.36.2"

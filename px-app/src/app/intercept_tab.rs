@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText};
-use px_proxy::{Decision, Direction, Held, Origin};
+use px_proxy::http1::split_head_body;
+use px_proxy::{Decision, Direction, HeldMessage, Origin};
 
-use super::detail::{EditTarget, selection_menu, show_keeping_selection};
+use super::codec_window::{EditTarget, selection_menu, show_keeping_selection};
+use super::editor_text::to_editor_text;
 use super::params_panel::params_ui;
 use super::repeater_tab::SEND_TO_REPEATER_KEY;
 use super::style::{GREEN, RED, yellow};
 use super::{PxApp, Tab};
-use crate::view;
 
 const FORWARD_KEY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::F);
 const DROP_KEY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::D);
@@ -21,7 +22,7 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Intercept の停止中キュー（UI 側のコピー）と編集中の内容。
 pub(super) struct InterceptState {
-    pub(super) held: Vec<Arc<Held>>,
+    pub(super) held: Vec<Arc<HeldMessage>>,
     /// 最後に読んだキューの版
     pub(super) version: u64,
     pub(super) checked: Instant,
@@ -47,14 +48,8 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    pub(super) fn new(held: &Held) -> Self {
-        // ヘッダの CR はエディタ上で見えず、行末の編集で壊しやすいので LF で表示する。
-        // 送信時にプロキシ側で CRLF に戻す。Body の改行はそのまま。
-        let head = String::from_utf8_lossy(&held.head).replace("\r\n", "\n");
-        let (text, binary_body) = match std::str::from_utf8(&held.body) {
-            Ok(b) => (format!("{head}{b}"), None),
-            Err(_) => (head, Some(held.body.clone())),
-        };
+    pub(super) fn new(held: &HeldMessage) -> Self {
+        let (text, binary_body) = to_editor_text(&held.head, held.body.as_slice());
         Self { original: text.clone(), text, binary_body, intercept_response: false, error: None }
     }
 
@@ -73,15 +68,15 @@ impl Editor {
 
     fn content_encoding(&self) -> Option<String> {
         let (head, _) = split_head_body(&self.text);
-        view::header_value(head, "content-encoding").map(str::to_string).filter(|v| !v.eq_ignore_ascii_case("identity"))
+        px_store::header_value(head, "content-encoding").map(str::to_string).filter(|v| !v.eq_ignore_ascii_case("identity"))
     }
 
     /// Content-Encoding を展開し、ヘッダを外して編集できる形にする。
     fn decode_body(&mut self) -> Result<(), String> {
         let (head, body) = split_head_body(&self.text);
-        let encoding = view::header_value(head, "content-encoding").unwrap_or_default().to_ascii_lowercase();
+        let encoding = px_store::header_value(head, "content-encoding").unwrap_or_default().to_ascii_lowercase();
         let body = self.binary_body.clone().unwrap_or_else(|| body.as_bytes().to_vec());
-        let decoded = view::decode_content(&encoding, &body)?.ok_or("Content-Encoding がありません")?;
+        let decoded = px_store::decode_content(&encoding, &body)?.ok_or("Content-Encoding がありません")?;
         // ヘッダ行の改行コードは保ったまま Content-Encoding 行だけ取り除く
         let new_head: String = head
             .split_inclusive('\n')
@@ -101,19 +96,7 @@ impl Editor {
     }
 }
 
-/// 最初の空行で head / body に分ける（CRLF / LF どちらでも）。head は空行を含む。
-pub(super) fn split_head_body(text: &str) -> (&str, &str) {
-    let mut pos = 0;
-    for line in text.split_inclusive('\n') {
-        pos += line.len();
-        if line == "\n" || line == "\r\n" {
-            return (&text[..pos], &text[pos..]);
-        }
-    }
-    (text, "")
-}
-
-fn held_label(h: &Held) -> String {
+fn held_label(h: &HeldMessage) -> String {
     let url = format!("{}://{}{}", h.scheme, h.host, h.target);
     match h.direction {
         Direction::Request => format!("→ {} {url}", h.method),
@@ -123,24 +106,24 @@ fn held_label(h: &Held) -> String {
 
 impl PxApp {
     pub(super) fn set_intercept(&mut self, on: bool) {
-        self.ctx.interceptor().set_enabled(on);
-        self.status = if on {
-            "Intercept ON: ルールに一致した通信を止めます".into()
+        self.proxy_ctx.interceptor().set_enabled(on);
+        self.status_message = if on {
+            "インターセプト ON: ルールに一致した通信を止めます".into()
         } else {
-            "Intercept OFF: 停止中の通信はすべて転送しました".into()
+            "インターセプト OFF: 停止中の通信はすべて転送しました".into()
         };
     }
 
     /// キューの変化を取り込む。新着があり設定が有効なら Intercept タブへ切り替える。
     pub(super) fn refresh_held(&mut self) {
-        let it = self.ctx.interceptor();
+        let it = self.proxy_ctx.interceptor();
         let stale = !self.intercept.held.is_empty() && self.intercept.checked.elapsed() >= PRUNE_INTERVAL;
-        if it.version() == self.intercept.version && !stale {
+        if it.queue_version() == self.intercept.version && !stale {
             return;
         }
         let known: HashSet<u64> = self.intercept.held.iter().map(|h| h.id).collect();
-        self.intercept.held = it.pending();
-        self.intercept.version = it.version();
+        self.intercept.held = it.held_messages();
+        self.intercept.version = it.queue_version();
         self.intercept.checked = Instant::now();
 
         let ids: HashSet<u64> = self.intercept.held.iter().map(|h| h.id).collect();
@@ -171,7 +154,7 @@ impl PxApp {
                 if let Some((head, _)) = &edited
                     && let Err(msg) = px_proxy::http1::validate_head(head, is_request)
                 {
-                    self.status = format!("Forward できません: {msg}");
+                    self.status_message = format!("Forward できません: {msg}");
                     e.error = Some(msg);
                     return;
                 }
@@ -179,8 +162,8 @@ impl PxApp {
             }
             (false, None) => Decision::FORWARD,
         };
-        if !self.ctx.interceptor().resolve(id, decision) {
-            self.status = "接続が既に切れていました".into();
+        if !self.proxy_ctx.interceptor().resolve(id, decision) {
+            self.status_message = "接続が既に切れていました".into();
         }
         let pos = self.intercept.held.iter().position(|h| h.id == id).unwrap_or(0);
         self.intercept.held.retain(|h| h.id != id);
@@ -193,7 +176,7 @@ impl PxApp {
         let Some(id) = self.intercept.selected else { return };
         let Some(h) = self.intercept.held.iter().find(|h| h.id == id) else { return };
         if h.direction != Direction::Request {
-            self.status = "Repeater に送れるのはリクエストだけです".into();
+            self.status_message = "再送信で開けるのはリクエストだけです".into();
             return;
         }
         let Some(e) = self.intercept.editors.get(&id) else { return };
@@ -201,7 +184,7 @@ impl PxApp {
         let title = format!("{} {}", h.method, h.host);
         let (text, binary) = (e.text.clone(), e.binary_body.clone());
         self.open_in_repeater(origin, text, binary, title);
-        self.status = "Repeater に送りました（Intercept で止めたリクエストはそのまま停止中です）".into();
+        self.status_message = "再送信タブで開きました（インターセプトで止めたリクエストはそのまま停止中です）".into();
     }
 
     pub(super) fn intercept_tab(&mut self, ui: &mut egui::Ui) {
@@ -219,12 +202,12 @@ impl PxApp {
             self.resolve_selected(true);
         }
 
-        let enabled = self.ctx.interceptor().is_enabled();
+        let enabled = self.proxy_ctx.interceptor().is_enabled();
         let selected = self.intercept.selected.and_then(|id| self.intercept.held.iter().find(|h| h.id == id).cloned());
         let mut to_repeater = false;
         let mut to_intruder = false;
         ui.horizontal(|ui| {
-            let (label, color) = if enabled { ("● Intercept ON", GREEN) } else { ("○ Intercept OFF", Color32::GRAY) };
+            let (label, color) = if enabled { ("● インターセプト ON", GREEN) } else { ("○ インターセプト OFF", Color32::GRAY) };
             if ui.add(egui::Button::new(RichText::new(label).color(color).strong()).min_size(egui::vec2(140.0, 0.0))).clicked()
             {
                 self.set_intercept(!enabled);
@@ -238,7 +221,7 @@ impl PxApp {
                 self.resolve_selected(true);
             }
             if ui.add_enabled(!self.intercept.held.is_empty(), egui::Button::new("すべて Forward")).clicked() {
-                self.ctx.interceptor().forward_all();
+                self.proxy_ctx.interceptor().forward_all();
             }
             ui.separator();
             if let Some(h) = &selected
@@ -246,13 +229,13 @@ impl PxApp {
             {
                 if h.direction == Direction::Request {
                     ui.checkbox(&mut editor.intercept_response, "このレスポンスも止める");
-                    ui.toggle_value(&mut self.params.open, "パラメータ表")
+                    ui.toggle_value(&mut self.params_panel.open, "パラメータ表")
                         .on_hover_text("Query・Cookie・form の Body を表で編集する（入力した値はエンコードして書き込みます）");
                     to_repeater = ui
-                        .button("Repeater に送る")
-                        .on_hover_text("編集中の内容で Repeater タブを開きます（Ctrl+R）。停止中のリクエストはそのまま残ります")
+                        .button("再送信で開く")
+                        .on_hover_text("編集中の内容で再送信タブを開きます（Ctrl+R）。停止中のリクエストはそのまま残ります")
                         .clicked();
-                    to_intruder = ui.button("Intruder に送る").clicked();
+                    to_intruder = ui.button("連続送信で開く").clicked();
                 }
                 let encoding = editor.content_encoding();
                 let resp = ui
@@ -262,11 +245,11 @@ impl PxApp {
                 if resp.clicked()
                     && let Err(e) = editor.decode_body()
                 {
-                    self.status = e;
+                    self.status_message = e;
                 }
                 ui.separator();
                 if ui.button("デコード…").on_hover_text("選択中のテキストをエンコード / デコード（右クリックからも）").clicked() {
-                    self.codec.open_with(self.selection.as_ref());
+                    self.codec_window.open_with(self.text_selection.as_ref());
                 }
             }
         });
@@ -291,7 +274,7 @@ impl PxApp {
                 let msg = if enabled {
                     "停止中の通信はありません。ルールに一致した通信がここに表示されます"
                 } else {
-                    "Intercept は OFF です。上のボタンで ON にすると、ルールに一致した通信を止めます"
+                    "インターセプトは OFF です。上のボタンで ON にすると、ルールに一致した通信を止めます"
                 };
                 ui.label(RichText::new(msg).weak());
             });
@@ -334,14 +317,14 @@ impl PxApp {
                     RichText::new(format!("[バイナリ Body {} bytes — 編集不可、そのまま送信します]", b.len())).color(RED),
                 );
             }
-            if h.direction == Direction::Request && self.params.open {
+            if h.direction == Direction::Request && self.params_panel.open {
                 egui::Panel::right("held_params").resizable(true).default_size(420.0).min_size(220.0).show(ui, |ui| {
-                    let out = params_ui(ui, &mut editor.text, EditTarget::Held(h.id), &mut self.params, &mut self.selection);
+                    let out = params_ui(ui, &mut editor.text, EditTarget::Held(h.id), &mut self.params_panel, &mut self.text_selection);
                     if out.changed {
                         editor.error = None;
                     }
                     if out.open_codec {
-                        self.codec.open_with(self.selection.as_ref());
+                        self.codec_window.open_with(self.text_selection.as_ref());
                     }
                 });
             }
@@ -355,8 +338,8 @@ impl PxApp {
                 if out.response.changed() {
                     editor.error = None;
                 }
-                if selection_menu(&out, &editor.text, Some(EditTarget::Held(h.id)), &mut self.selection) {
-                    self.codec.open_with(self.selection.as_ref());
+                if selection_menu(&out, &editor.text, Some(EditTarget::Held(h.id)), &mut self.text_selection) {
+                    self.codec_window.open_with(self.text_selection.as_ref());
                 }
             });
         });
@@ -367,8 +350,8 @@ impl PxApp {
 mod tests {
     use super::*;
 
-    fn held(head: &[u8], body: &[u8]) -> Held {
-        Held {
+    fn held(head: &[u8], body: &[u8]) -> HeldMessage {
+        HeldMessage {
             id: 1,
             direction: Direction::Response,
             scheme: "https",
@@ -380,13 +363,6 @@ mod tests {
             head: head.to_vec(),
             body: body.to_vec(),
         }
-    }
-
-    #[test]
-    fn split_handles_crlf_and_lf() {
-        assert_eq!(split_head_body("A\r\nB: c\r\n\r\nbody\r\n\r\nx"), ("A\r\nB: c\r\n\r\n", "body\r\n\r\nx"));
-        assert_eq!(split_head_body("A\nB: c\n\nbody"), ("A\nB: c\n\n", "body"));
-        assert_eq!(split_head_body("A\r\n"), ("A\r\n", ""));
     }
 
     #[test]

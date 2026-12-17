@@ -8,9 +8,9 @@ use egui::{Align, Color32, Layout, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use super::PxApp;
-use super::split::Split;
+use super::split_pane::Split;
 use crate::diff::{self, Diff, Line};
-use crate::view::{self, Rendered};
+use crate::message_view::{self, RenderedMessage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -23,11 +23,11 @@ pub(super) struct CompareItem {
     id: i64,
     label: String,
     /// [Request, Response]
-    sides: [Rendered; 2],
+    sides: [RenderedMessage; 2],
 }
 
 impl CompareItem {
-    pub(super) fn new(id: i64, label: String, sides: [Rendered; 2]) -> Self {
+    pub(super) fn new(id: i64, label: String, sides: [RenderedMessage; 2]) -> Self {
         Self { id, label, sides }
     }
 
@@ -43,25 +43,26 @@ impl CompareItem {
 /// 差分の計算に使った条件（変わったら計算し直す）。
 type DiffKey = (i64, i64, Part, bool);
 
-pub(super) struct Comparer {
+pub(super) struct ComparerState {
     /// [A, B]
     slots: [Option<CompareItem>; 2],
     part: Part,
     /// JSON / HTML / XML は整形してから比べる
     pretty: bool,
+    options: super::structure::Options,
     diff: Option<(DiffKey, Diff)>,
     /// 今いる変更のかたまり
     hunk: usize,
     scroll_to: Option<usize>,
 }
 
-impl Default for Comparer {
+impl Default for ComparerState {
     fn default() -> Self {
-        Self { slots: [None, None], part: Part::Response, pretty: true, diff: None, hunk: 0, scroll_to: None }
+        Self { options: Default::default(), slots: [None, None], part: Part::Response, pretty: true, diff: None, hunk: 0, scroll_to: None }
     }
 }
 
-impl Comparer {
+impl ComparerState {
     /// 空いている方に入れる。両方埋まっていれば B を A へ送り、新しいものを B にする。
     /// 入れた側の名前（"A" / "B"）を返す。
     pub(super) fn push(&mut self, item: CompareItem) -> &'static str {
@@ -106,7 +107,7 @@ fn colors(dark: bool, left: bool) -> (Color32, Color32) {
 const MAX_LINE_SHOWN: usize = 2000;
 
 fn line_job(text: &str, spans: &[Range<usize>], font: egui::FontId, color: Color32, highlight: Color32) -> LayoutJob {
-    let text = view::truncate_str(text, MAX_LINE_SHOWN);
+    let text = px_store::truncate_str(text, MAX_LINE_SHOWN);
     let mut job = LayoutJob::default();
     let plain = TextFormat { font_id: font.clone(), color, ..Default::default() };
     let marked = TextFormat { background: highlight, ..plain.clone() };
@@ -136,19 +137,19 @@ impl PxApp {
             Ok(Some(d)) => {
                 let s = &d.summary;
                 let label = format!("#{id} {} {}{} → {}", s.method, s.host, s.target, s.status.map_or("ERR".into(), |c| c.to_string()));
-                let request = view::render_message(&d.req_head, &d.req_body, &format!("{id}/cmp-req"));
+                let request = message_view::render_message(&d.req_head, &d.req_body, &format!("{id}/cmp-req"));
                 let response = match &d.res_head {
-                    Some(h) => view::render_message(h, &d.res_body, &format!("{id}/cmp-res")),
-                    None => Rendered::plain(s.error.clone().map(|e| format!("[エラー] {e}")).unwrap_or_default()),
+                    Some(h) => message_view::render_message(h, &d.res_body, &format!("{id}/cmp-res")),
+                    None => RenderedMessage::plain(s.error.clone().map(|e| format!("[エラー] {e}")).unwrap_or_default()),
                 };
                 for uri in self.comparer.image_uris() {
                     self.egui_ctx.forget_image(uri);
                 }
                 let slot = self.comparer.push(CompareItem::new(id, label, [request, response]));
-                self.status = format!("#{id} を Comparer の {slot} に入れました");
+                self.status_message = format!("#{id} をデータ比較の {slot} に入れました");
             }
             Ok(None) => {}
-            Err(e) => self.status = format!("読み込みに失敗: {e}"),
+            Err(e) => self.status_message = format!("読み込みに失敗: {e}"),
         }
     }
 
@@ -185,6 +186,7 @@ impl PxApp {
         });
         ui.separator();
 
+        if c.options.controls(ui) { c.diff = None; }
         let (Some(a), Some(b)) = (&c.slots[0], &c.slots[1]) else {
             let mut remove = None;
             for (i, name) in ["A", "B"].into_iter().enumerate() {
@@ -197,7 +199,7 @@ impl PxApp {
             }
             ui.centered_and_justified(|ui| {
                 ui.label(
-                    RichText::new("History・サイトマップ・検出の一覧で右クリック →「Comparer に送る」で、比べる通信を 2 件選んでください")
+                    RichText::new("ログ・サイトマップ・検出の一覧で右クリック →「データ比較に追加」で、比べる通信を 2 件選んでください")
                         .weak(),
                 )
             });
@@ -205,7 +207,25 @@ impl PxApp {
         };
         let key = (a.id, b.id, c.part, c.pretty);
         if c.diff.as_ref().is_none_or(|(k, _)| *k != key) {
-            let d = diff::diff(a.text(c.part, c.pretty), b.text(c.part, c.pretty));
+            let render = |item: &CompareItem| {
+                let r = &item.sides[c.part as usize];
+                c.options.render(item.text(c.part, c.pretty), &r.head, &r.text[r.body_start..], || {
+                    let d = self.reader.as_ref()?.analysis_detail(item.id,c.part == Part::Request,c.part == Part::Response).ok()??;
+                    Some(if c.part == Part::Request { d.req_body } else { d.res_body })
+                })
+            };
+            let mut d = diff::diff(&render(a), &render(b));
+            if c.options.changes {
+                d.hunks.clear();
+                let mut previous = false;
+                let mut n = 0;
+                d.rows.retain(|row| {
+                    if row.changed && !previous { d.hunks.push(n); }
+                    previous = row.changed;
+                    n += usize::from(row.changed);
+                    row.changed
+                });
+            }
             c.hunk = 0;
             c.scroll_to = d.hunks.first().copied();
             c.diff = Some((key, d));
@@ -241,7 +261,7 @@ impl PxApp {
                 let job = line_job(&l.text, &l.spans, font.clone(), text_color, mark);
                 let r = ui.add(egui::Label::new(job).truncate());
                 if l.text.len() > 120 {
-                    r.on_hover_text(view::truncate_str(&l.text, 8 * 1024));
+                    r.on_hover_text(px_store::truncate_str(&l.text, 8 * 1024));
                 }
             }
         };
@@ -295,12 +315,12 @@ mod tests {
     use super::*;
 
     fn item(id: i64) -> CompareItem {
-        CompareItem::new(id, format!("#{id}"), [Rendered::plain(String::new()), Rendered::plain(String::new())])
+        CompareItem::new(id, format!("#{id}"), [RenderedMessage::plain(String::new()), RenderedMessage::plain(String::new())])
     }
 
     #[test]
     fn push_fills_then_shifts() {
-        let mut c = Comparer::default();
+        let mut c = ComparerState::default();
         assert_eq!(c.push(item(1)), "A");
         assert_eq!(c.push(item(2)), "B");
         assert_eq!(c.push(item(3)), "B");

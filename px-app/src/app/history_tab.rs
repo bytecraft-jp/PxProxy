@@ -4,14 +4,14 @@ use std::collections::{BTreeSet, HashMap};
 
 use egui::{Align, Color32, Layout, RichText};
 use egui_extras::{Column, TableBuilder};
-use px_store::{Filter, FlowSource, FlowSummary, Highlight};
+use px_store::{Filter, FlowSource, FlowSummary, RowColor};
 
-use super::export::{self, CopyAs};
+use super::flow_menu::{MenuContext, flow_menu};
 use super::filter_bar::FilterForm;
-use super::rows::{self, DeleteRequest, RowAction};
-use super::style::{RED, highlight_color, severity_color, status_color, yellow};
+use super::history_actions::{self, DeleteRequest, RowAction};
+use super::style::{RED, row_display_color, severity_color, status_color, yellow};
 use super::PxApp;
-use crate::view;
+use crate::display_format;
 
 const SUMMARY_CACHE_MAX: usize = 20_000;
 
@@ -29,6 +29,7 @@ pub(super) struct HistoryState {
     pub(super) last_id: i64,
     /// 本文検索の途中（記録済みの通信を調べ終えていない）
     pub(super) scanning: bool,
+    pub(super) search: super::history_search::HistorySearch,
     pub(super) total: i64,
     pub(super) cache: HashMap<i64, FlowSummary>,
     pub(super) follow: bool,
@@ -54,6 +55,7 @@ impl Default for HistoryState {
             ids: Vec::new(),
             last_id: 0,
             scanning: false,
+            search: Default::default(),
             total: 0,
             cache: HashMap::new(),
             follow: true,
@@ -103,17 +105,15 @@ impl PxApp {
 
         let HistoryState { ids, cache, picked, note_edit, .. } = &mut self.history;
         let reader = self.reader.as_ref();
-        let selected = self.selected;
+        let selected = self.selected_flow_id;
         let shown = ids.len();
         // (行, クリックしたときの修飾キー)
         let mut clicked: Option<(i64, egui::Modifiers)> = None;
         let mut row_action: Option<RowAction> = None;
         let mut scope_add: Option<(String, bool)> = None;
         let mut passthrough_add: Option<String> = None;
-        let mut to_repeater = None;
-        let mut to_intruder = None;
-        let mut to_comparer = None;
-        let mut to_copy: Option<(i64, CopyAs)> = None;
+        let mut flow_action = None;
+        let mut to_access_check = None;
         let mut to_har: Option<Vec<i64>> = None;
         // (id, 確定したメモ)。None は取り消し
         let mut note_done: Option<Option<(i64, String)>> = None;
@@ -131,7 +131,7 @@ impl PxApp {
                     match title {
                         "時刻" => r.on_hover_text("リクエストを受け取った時刻（ローカル時刻）"),
                         "備考" => r.on_hover_text(
-                            "エラー・Intercept での編集・Repeater / Intruder から送った通信・TLS パススルー・ダミーサーバが応答した通信・HAR から取り込んだ通信・WebSocket・Body の切り詰め・パッシブチェックの検出を表示します",
+                            "エラー・インターセプトでの編集・再送信 / 連続送信から送った通信・TLS パススルー・ダミーサーバが応答した通信・HAR から取り込んだ通信・WebSocket・Body の切り詰め・パッシブチェックの検出を表示します",
                         ),
                         "メモ" => r.on_hover_text("セルをダブルクリック（または右クリック →「メモを編集」）で入力します"),
                         _ => r,
@@ -155,11 +155,11 @@ impl PxApp {
                     });
                     row.col(|ui| {
                         tint_cell(ui, tint);
-                        ui.label(view::format_time_short(s.started_at_us)).on_hover_text(view::format_datetime(s.started_at_us));
+                        ui.label(display_format::format_time_short(s.started_at_us)).on_hover_text(display_format::format_datetime(s.started_at_us));
                     });
                     row.col(|ui| {
                         tint_cell(ui, tint);
-                        ui.add(egui::Label::new(px_store::codec::origin(&s.scheme, &s.host, s.port)).truncate());
+                        ui.add(egui::Label::new(px_store::url::origin(&s.scheme, &s.host, s.port)).truncate());
                     });
                     row.col(|ui| {
                         tint_cell(ui, tint);
@@ -192,7 +192,7 @@ impl PxApp {
                     });
                     row.col(|ui| {
                         tint_cell(ui, tint);
-                        ui.label(view::human_size(s.res_body_len));
+                        ui.label(display_format::human_size(s.res_body_len));
                     });
                     row.col(|ui| {
                         tint_cell(ui, tint);
@@ -218,10 +218,13 @@ impl PxApp {
                         }
                         match s.source {
                             FlowSource::Repeater => {
-                                ui.label(RichText::new("Repeater").weak());
+                                ui.label(RichText::new("再送信").weak());
                             }
                             FlowSource::Intruder => {
-                                ui.label(RichText::new("Intruder").weak());
+                                ui.label(RichText::new("連続送信").weak());
+                            }
+                            FlowSource::AccessCheck => {
+                                ui.label(RichText::new("権限チェック").weak());
                             }
                             FlowSource::Tunnel => {
                                 ui.label(RichText::new("TLS パススルー").weak());
@@ -274,28 +277,22 @@ impl PxApp {
                         clicked = Some((id, resp.ctx.input(|i| i.modifiers)));
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Repeater に送る (Ctrl+R)").clicked() {
-                            to_repeater = Some(id);
+                        if let Some(action) = flow_menu(ui, id, MenuContext::History) {
+                            flow_action = Some(action);
                         }
-                        if ui.button("Intruder に送る").clicked() {
-                            to_intruder = Some(id);
-                        }
-                        if ui.button("Comparer に送る").on_hover_text("2 件送ると差分を表示します").clicked() {
-                            to_comparer = Some(id);
-                        }
-                        let mut copy = None;
-                        export::copy_menu(ui, &mut copy);
-                        to_copy = copy.map(|c| (id, c)).or(to_copy);
                         if ui.button("メモを編集").clicked() {
                             note_start = Some(id);
                         }
                         ui.separator();
                         let targets: Vec<i64> = if picked.contains(&id) { picked.iter().copied().collect() } else { vec![id] };
                         let what = if targets.len() == 1 { "この通信".to_string() } else { format!("選択した {} 件", targets.len()) };
+                        if ui.button(format!("権限チェックに追加（{what}）")).clicked() {
+                            to_access_check = Some(targets.clone());
+                        }
                         if ui.button(format!("HAR に保存…（{what}）")).clicked() {
                             to_har = Some(targets.clone());
                         }
-                        rows::row_menu(ui, &targets, shown, &mut row_action);
+                        history_actions::history_row_menu(ui, &targets, shown, &mut row_action);
                         ui.separator();
                         ui.label(RichText::new(&s.host).strong());
                         if ui.button("このホストを診断対象に追加").clicked() {
@@ -328,17 +325,11 @@ impl PxApp {
         if let Some(host) = passthrough_add {
             self.add_passthrough_host(&host);
         }
-        if let Some(id) = to_repeater {
-            self.send_to_repeater(id);
+        if let Some(action) = flow_action {
+            action.apply(self);
         }
-        if let Some(id) = to_intruder {
-            self.send_to_intruder(id);
-        }
-        if let Some(id) = to_comparer {
-            self.send_to_comparer(id);
-        }
-        if let Some((id, what)) = to_copy {
-            self.copy_request(id, what);
+        if let Some(ids) = to_access_check {
+            self.add_to_access_check(&ids);
         }
         if let Some(ids) = to_har {
             self.menu_export_har(ids);
@@ -370,8 +361,8 @@ impl PxApp {
 }
 
 /// 一覧の行の背景（選択・縞模様が透けるよう半透明にする）。
-fn row_tint(h: Highlight) -> Color32 {
-    highlight_color(h).gamma_multiply(0.35)
+fn row_tint(h: RowColor) -> Color32 {
+    row_display_color(h).gamma_multiply(0.35)
 }
 
 /// セルの背景を塗る。文字より先に呼ぶ。

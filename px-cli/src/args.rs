@@ -31,12 +31,12 @@ pxproxy-cli — GUI なしで pxproxy を使うコマンド
 pub enum Command {
     Help,
     Version,
-    Run { project: PathBuf, listen: SocketAddr, create: bool, quiet: bool },
-    Export { project: PathBuf, zip: PathBuf },
-    Import { zip: PathBuf, dest: PathBuf },
-    HarExport { project: PathBuf, har: PathBuf },
-    HarImport { har: PathBuf, project: PathBuf },
-    Ca { out: Option<PathBuf> },
+    RunProxy { project: PathBuf, listen: SocketAddr, create: bool, quiet: bool },
+    ExportZip { project: PathBuf, zip: PathBuf },
+    ImportZip { zip: PathBuf, dest: PathBuf },
+    ExportHar { project: PathBuf, har: PathBuf },
+    ImportHar { har: PathBuf, project: PathBuf },
+    OutputCaCert { out: Option<PathBuf> },
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -74,31 +74,31 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         "run" => {
             expect(1)?;
             let listen = listen.parse().map_err(|e| format!("待受アドレスが不正です ({listen}): {e}"))?;
-            Ok(Command::Run { project: positional.remove(0), listen, create, quiet })
+            Ok(Command::RunProxy { project: positional.remove(0), listen, create, quiet })
         }
         "export" => {
             expect(2)?;
             let zip = positional.pop().expect("2 args");
-            Ok(Command::Export { project: positional.remove(0), zip })
+            Ok(Command::ExportZip { project: positional.remove(0), zip })
         }
         "import" => {
             expect(2)?;
             let dest = positional.pop().expect("2 args");
-            Ok(Command::Import { zip: positional.remove(0), dest })
+            Ok(Command::ImportZip { zip: positional.remove(0), dest })
         }
         "har-export" => {
             expect(2)?;
             let har = positional.pop().expect("2 args");
-            Ok(Command::HarExport { project: positional.remove(0), har })
+            Ok(Command::ExportHar { project: positional.remove(0), har })
         }
         "har-import" => {
             expect(2)?;
             let project = positional.pop().expect("2 args");
-            Ok(Command::HarImport { har: positional.remove(0), project })
+            Ok(Command::ImportHar { har: positional.remove(0), project })
         }
         "ca" => {
             expect(0)?;
-            Ok(Command::Ca { out })
+            Ok(Command::OutputCaCert { out })
         }
         other => Err(format!("不明なコマンド: {other}")),
     }
@@ -118,17 +118,17 @@ mod tests {
         assert_eq!(p(&["--version"]), Ok(Command::Version));
         assert_eq!(
             p(&["run", "a.pxproj", "-l", "0.0.0.0:9000", "--create", "-q"]),
-            Ok(Command::Run { project: "a.pxproj".into(), listen: "0.0.0.0:9000".parse().unwrap(), create: true, quiet: true })
+            Ok(Command::RunProxy { project: "a.pxproj".into(), listen: "0.0.0.0:9000".parse().unwrap(), create: true, quiet: true })
         );
         assert_eq!(
             p(&["run", "a.pxproj"]),
-            Ok(Command::Run { project: "a.pxproj".into(), listen: DEFAULT_LISTEN.parse().unwrap(), create: false, quiet: false })
+            Ok(Command::RunProxy { project: "a.pxproj".into(), listen: DEFAULT_LISTEN.parse().unwrap(), create: false, quiet: false })
         );
-        assert_eq!(p(&["export", "a", "b.zip"]), Ok(Command::Export { project: "a".into(), zip: "b.zip".into() }));
-        assert_eq!(p(&["import", "b.zip", "c"]), Ok(Command::Import { zip: "b.zip".into(), dest: "c".into() }));
-        assert_eq!(p(&["har-export", "a", "b.har"]), Ok(Command::HarExport { project: "a".into(), har: "b.har".into() }));
-        assert_eq!(p(&["har-import", "b.har", "a"]), Ok(Command::HarImport { har: "b.har".into(), project: "a".into() }));
-        assert_eq!(p(&["ca", "-o", "ca.crt"]), Ok(Command::Ca { out: Some("ca.crt".into()) }));
+        assert_eq!(p(&["export", "a", "b.zip"]), Ok(Command::ExportZip { project: "a".into(), zip: "b.zip".into() }));
+        assert_eq!(p(&["import", "b.zip", "c"]), Ok(Command::ImportZip { zip: "b.zip".into(), dest: "c".into() }));
+        assert_eq!(p(&["har-export", "a", "b.har"]), Ok(Command::ExportHar { project: "a".into(), har: "b.har".into() }));
+        assert_eq!(p(&["har-import", "b.har", "a"]), Ok(Command::ImportHar { har: "b.har".into(), project: "a".into() }));
+        assert_eq!(p(&["ca", "-o", "ca.crt"]), Ok(Command::OutputCaCert { out: Some("ca.crt".into()) }));
         assert_eq!(p(&["run", "a", "--help"]), Ok(Command::Help));
     }
 

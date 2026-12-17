@@ -2,47 +2,26 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-use px_store::{FlowSink, FlowSource, NewFlow, Timing, classify, content_type};
+use px_store::{FlowSink, FlowSource, NewFlow, classify, content_type};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+use super::recording::{new_flow, now_us, request_timing};
 use super::stream::Prefixed;
 use super::target::{Route, Target, route_request};
-use super::upstream::{ConnectTiming, Upstream, connect, read_final_head};
-use crate::http1::{BodyKind, Conn, RelayError, RequestHead, ResponseHead, rebuild_message};
-use crate::intercept::{Decision, Direction, Held};
+use super::upstream::{Upstream, connect, read_final_head};
+use crate::http1::{BodyKind, Conn, RelayError, RequestHead, ResponseHead, parse_edited_request, rebuild_message};
+use crate::intercept::{Decision, Direction, HeldMessage};
 use crate::mock::{MockRequest, MockServer};
-use crate::rules::CompiledRules;
-use crate::ws::{self, Deflate, Recorder};
+use crate::settings::CompiledSettings;
+use crate::websocket::{self, Deflate, Recorder};
 use crate::{ProxyContext, ProxyError, Result};
 
-const DROPPED_REQUEST: &str = "Intercept でリクエストを破棄しました";
-const DROPPED_RESPONSE: &str = "Intercept でレスポンスを破棄しました";
+const DROPPED_REQUEST: &str = "インターセプトでリクエストを破棄しました";
+const DROPPED_RESPONSE: &str = "インターセプトでレスポンスを破棄しました";
 /// これより大きいリクエスト Body は（Intercept で止めないなら）溜めずに流す
 const STREAM_REQUEST_OVER: u64 = 1024 * 1024;
-
-pub(crate) fn now_us() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0)
-}
-
-/// 所要時間の内訳（受信の時間は記録するときに残りから決める）。
-/// `conn` は新しく接続したときの各段階の時間、`send_start` / `sent` / `head` はリクエストを送り始めた・送り終えた・
-/// レスポンスのヘッドを受け取った時刻。
-pub(crate) fn timing(started: Instant, conn: Option<ConnectTiming>, send_start: Instant, sent: Instant, head: Instant) -> Timing {
-    let us = |d: Duration| d.as_micros() as i64;
-    let setup = conn.map_or(Duration::ZERO, |c| c.total() - c.queued);
-    Timing {
-        // 接続の空き待ち（queued）もここに入る
-        blocked_us: us(send_start.saturating_duration_since(started).saturating_sub(setup)),
-        dns_us: conn.map(|c| us(c.dns)),
-        connect_us: conn.map(|c| us(c.connect)),
-        tls_us: conn.and_then(|c| c.tls).map(us),
-        send_us: us(sent.saturating_duration_since(send_start)),
-        wait_us: us(head.saturating_duration_since(sent)),
-        receive_us: 0,
-    }
-}
 
 /// 段階ごとの結果。`Done` なら記録とクライアントへの応答（または切断）は済んでいて、この接続を終える。
 enum Step<T> {
@@ -61,7 +40,7 @@ struct Exchange {
     started_at_us: i64,
     started: Instant,
     /// このリクエストを受け取った時点の設定
-    rules: Arc<CompiledRules>,
+    settings: Arc<CompiledSettings>,
     /// Body の記録の上限
     keep: usize,
 }
@@ -119,12 +98,12 @@ where
             client.io.write_all(&simple_response(400, "Bad Request", "missing Host")).await?;
             return Ok(());
         };
-        let rules = ctx.interceptor.rules();
-        let keep = rules.max_record_body();
-        let mut ex = Exchange { target, head, path, wire_head, started_at_us, started, rules, keep };
+        let settings = ctx.settings();
+        let keep = settings.max_record_body();
+        let mut ex = Exchange { target, head, path, wire_head, started_at_us, started, settings, keep };
 
         // ---- ダミーサーバ: 上流へは送らずに設定した応答を返す（Intercept の対象外）
-        if let Some(mock) = ex.rules.mock_for(&ex.target.host) {
+        if let Some(mock) = ex.settings.mock_server_for(&ex.target.host) {
             let flow = ex.flow(ex.wire_head.clone(), Vec::new());
             if serve_mock(&mut client, ctx, mock, &ex.head, flow, started, keep).await? {
                 continue;
@@ -137,7 +116,7 @@ where
         let hold_request = ctx.interceptor.is_enabled() && {
             let kind = classify(&ex.path, &ex.wire_head, None);
             let url = format!("{}://{}:{}{}", ex.target.scheme.as_str(), ex.target.host, ex.target.port, ex.path);
-            ex.rules.request_matches(&url, &ex.target.host, &ex.path, kind)
+            ex.settings.should_intercept_request(&url, &ex.target.host, &ex.path, kind)
         };
         // 大きな Body は溜めずに流す（止めて編集するなら全体が要るので溜める）
         let stream_request = !hold_request
@@ -170,7 +149,7 @@ where
         let hold_response = ctx.interceptor.is_enabled()
             && res_head.status != 101
             && (intercept_response
-                || ex.rules.response_matches(
+                || ex.settings.should_intercept_response(
                     &ex.target.host,
                     &ex.path,
                     classify(&ex.path, &ex.wire_head, ct.as_deref()),
@@ -257,7 +236,7 @@ where
     *upstream = Some((ex.target.clone(), up));
     match res {
         Ok(Some(h)) => {
-            flow.timing = Some(timing(ex.started, conn, send_start, sent, Instant::now()));
+            flow.timing = Some(request_timing(ex.started, conn, send_start, sent, Instant::now()));
             Ok(Step::Next((flow, h)))
         }
         Ok(None) => {
@@ -287,7 +266,7 @@ where
 
     // ---- Intercept (リクエスト)
     if hold {
-        let held = Held {
+        let held = HeldMessage {
             id: 0,
             direction: Direction::Request,
             scheme: ex.target.scheme.as_str(),
@@ -309,7 +288,7 @@ where
                 intercept_response = r;
                 if let Some((h, b)) = edited {
                     let changed = b != req_decoded;
-                    let rb = rebuild_message(&h, &b, changed, ex.rules.fix_content_length());
+                    let rb = rebuild_message(&h, &b, changed, ex.settings.fix_content_length());
                     if changed || rb.head != ex.wire_head {
                         let parsed = match parse_edited_request(&rb.head).await {
                             Ok(p) => p,
@@ -374,7 +353,7 @@ where
         .await;
         match result {
             Ok((Some(h), sent)) => {
-                flow.timing = Some(timing(ex.started, conn, send_start, sent, Instant::now()));
+                flow.timing = Some(request_timing(ex.started, conn, send_start, sent, Instant::now()));
                 return Ok(Step::Next((flow, h)));
             }
             Ok((None, _)) | Err(_) if reused && !retried => {
@@ -415,7 +394,7 @@ where
     let mut res_decoded = res_body.decoded.unwrap_or_else(|| res_wire_body.clone());
     let mut client_res = res_head;
     let mut client_res_kind = res_kind;
-    let held = Held {
+    let held = HeldMessage {
         id: 0,
         direction: Direction::Response,
         scheme: ex.target.scheme.as_str(),
@@ -436,7 +415,7 @@ where
         }
         Decision::Forward { edited: Some((h, b)), .. } => {
             let changed = b != res_decoded;
-            let rb = rebuild_message(&h, &b, changed, ex.rules.fix_content_length());
+            let rb = rebuild_message(&h, &b, changed, ex.settings.fix_content_length());
             if changed || rb.head != client_res.raw {
                 let parsed = match Conn::new(&rb.head[..]).read_response_head().await {
                     Ok(Some(p)) => p,
@@ -524,7 +503,7 @@ where
     let rec = recorded.filter(|_| websocket).map(|(sink, flow_id)| Recorder { sink, flow_id, keep });
     if websocket {
         let deflate = Deflate::negotiated(&res.headers);
-        ws::relay(client_io, client_buf, up_io, up_buf, rec, deflate).await?;
+        websocket::relay(client_io, client_buf, up_io, up_buf, rec, deflate).await?;
     } else {
         let mut client_io = Prefixed { prefix: client_buf, inner: client_io };
         let mut up_io = Prefixed { prefix: up_buf, inner: up_io };
@@ -605,45 +584,6 @@ async fn read_next_request<S: AsyncRead + Unpin>(
         }
     }
     client.read_request_head().await
-}
-
-pub(crate) fn new_flow(
-    target: &Target,
-    started_at_us: i64,
-    method: &str,
-    path: String,
-    req_head: Vec<u8>,
-    req_body: Vec<u8>,
-) -> NewFlow {
-    NewFlow {
-        source: FlowSource::Proxy,
-        started_at_us,
-        duration_us: 0,
-        scheme: target.scheme.as_str().into(),
-        host: target.host.clone(),
-        port: target.port,
-        method: method.to_string(),
-        target: path,
-        status: None,
-        req_head,
-        req_body,
-        res_head: None,
-        res_body: Vec::new(),
-        error: None,
-        orig_request: None,
-        orig_response: None,
-        req_body_total: None,
-        res_body_total: None,
-        timing: None,
-    }
-}
-
-pub(crate) async fn parse_edited_request(head: &[u8]) -> Result<RequestHead> {
-    match Conn::new(head).read_request_head().await {
-        Ok(Some(p)) => Ok(p),
-        Ok(None) => Err(ProxyError::Parse("編集後のリクエストが空です".into())),
-        Err(e) => Err(ProxyError::Parse(format!("編集後のリクエストを解析できません: {e}"))),
-    }
 }
 
 /// 上流エラー時: 502 を返し、エラー付きでフローを記録して接続を閉じる。

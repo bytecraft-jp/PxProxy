@@ -5,6 +5,7 @@ use egui::RichText;
 use px_proxy::{ProjectSettings, ScopeRule};
 use px_store::FlowKind;
 
+use super::session_settings::session_section;
 use super::style::{RED, chip};
 use super::PxApp;
 
@@ -14,7 +15,7 @@ impl PxApp {
         let settings = match &self.project {
             Some(p) => match std::fs::read_to_string(p.settings_path()) {
                 Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                    self.status = format!("settings.toml を読めませんでした（既定値を使用）: {e}");
+                    self.status_message = format!("settings.toml を読めませんでした（既定値を使用）: {e}");
                     ProjectSettings::default()
                 }),
                 Err(_) => ProjectSettings::default(),
@@ -22,7 +23,7 @@ impl PxApp {
             None => ProjectSettings::default(),
         };
         self.settings = settings.clone();
-        self.settings_error = self.ctx.interceptor().set_settings(settings);
+        self.settings_error = self.proxy_ctx.set_settings(settings);
     }
 
     /// History の「診断対象のみ」で使う判定を、現在の設定で読み取り接続に登録する。
@@ -30,16 +31,16 @@ impl PxApp {
         let Some(reader) = &self.reader else { return };
         let scope = self.settings.scope.clone();
         if let Err(e) = reader.set_scope(move |host, target| scope.contains(host, target)) {
-            self.status = format!("診断対象フィルタの設定に失敗: {e}");
+            self.status_message = format!("診断対象フィルタの設定に失敗: {e}");
         }
         if self.history.filter.in_scope_only {
-            self.reset_list();
+            self.reset_history_search();
         }
         if self.site_map.in_scope_only {
             self.site_map.reset();
-            self.reset_list();
+            self.reset_history_search();
         }
-        self.findings.dirty = true;
+        self.findings.reload();
         if self.endpoints.in_scope_only {
             self.endpoints.reset();
         }
@@ -48,7 +49,7 @@ impl PxApp {
     pub(super) fn apply_settings(&mut self, settings: ProjectSettings) {
         let scope_changed = settings.scope != self.settings.scope;
         self.settings = settings.clone();
-        self.settings_error = self.ctx.interceptor().set_settings(settings);
+        self.settings_error = self.proxy_ctx.set_settings(settings);
         if scope_changed {
             self.sync_scope_filter();
         }
@@ -57,7 +58,7 @@ impl PxApp {
             .map_err(|e| e.to_string())
             .and_then(|text| std::fs::write(p.settings_path(), text).map_err(|e| e.to_string()));
         if let Err(e) = result {
-            self.status = format!("設定の保存に失敗: {e}");
+            self.status_message = format!("設定の保存に失敗: {e}");
         }
     }
 
@@ -69,7 +70,7 @@ impl PxApp {
             list.push(ScopeRule { enabled: true, host: host.to_string(), path: String::new() });
         }
         self.apply_settings(s);
-        self.status = format!("{host} を診断対象{}", if exclude { "から除外しました" } else { "に追加しました" });
+        self.status_message = format!("{host} を診断対象{}", if exclude { "から除外しました" } else { "に追加しました" });
     }
 
     /// History の右クリックから TLS パススルーにホストを追加する。
@@ -83,7 +84,7 @@ impl PxApp {
             s.tls_passthrough.push('\n');
         }
         self.apply_settings(s);
-        self.status = format!("{host} を TLS パススルーに追加しました（新しい接続から復号せずに中継します）");
+        self.status_message = format!("{host} を TLS パススルーに追加しました（新しい接続から復号せずに中継します）");
     }
 
     pub(super) fn settings_tab(&mut self, ui: &mut egui::Ui) {
@@ -106,7 +107,7 @@ impl PxApp {
 
             ui.add_space(16.0);
             ui.separator();
-            ui.heading("Intercept ルール");
+            ui.heading("インターセプトルール");
             let r = &mut s.intercept;
             ui.checkbox(&mut r.only_in_scope, "診断対象の通信だけ止める");
             ui.horizontal_wrapped(|ui| {
@@ -128,7 +129,7 @@ impl PxApp {
                 ui.colored_label(RED, e);
             }
             ui.add_space(6.0);
-            ui.checkbox(&mut r.responses, "レスポンスもルールで止める（個別指定は Intercept 画面の「このレスポンスも止める」）");
+            ui.checkbox(&mut r.responses, "レスポンスもルールで止める（個別指定はインターセプト画面の「このレスポンスも止める」）");
             ui.add_enabled_ui(r.responses, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Content-Type に含む");
@@ -141,14 +142,14 @@ impl PxApp {
             });
             ui.add_space(6.0);
             ui.checkbox(&mut r.fix_content_length, "Body を編集したら Content-Length / chunked を自動で付け直す");
-            ui.checkbox(&mut r.switch_to_tab, "通信を止めたら Intercept タブへ切り替える");
+            ui.checkbox(&mut r.switch_to_tab, "通信を止めたらインターセプトタブへ切り替える");
 
             ui.add_space(16.0);
             ui.separator();
             ui.heading("hosts（名前解決の上書き）");
             ui.label(
                 RichText::new(
-                    "OS の hosts ファイルと同じ書式で、接続先の IP アドレスを指定します（1 行に「IP ホスト名…」、# 以降はコメント）。ホスト名には * と ? のワイルドカードが使え、上の行が優先されます。Host ヘッダや TLS の SNI・証明書の検証は元のホスト名のままです。Repeater の送信にも適用されます。",
+                    "OS の hosts ファイルと同じ書式で、接続先の IP アドレスを指定します（1 行に「IP ホスト名…」、# 以降はコメント）。ホスト名には * と ? のワイルドカードが使え、上の行が優先されます。Host ヘッダや TLS の SNI・証明書の検証は元のホスト名のままです。再送信にも適用されます。",
                 )
                 .weak(),
             );
@@ -168,7 +169,7 @@ impl PxApp {
             ui.heading("接続の制限");
             ui.label(
                 RichText::new(
-                    "ルータの IP フラッド検出などに引っ掛かる場合に、接続先への接続を抑えます（0 は無制限）。上限に達した通信は空きが出るまで待ち、待っている通信があれば keep-alive で使っていない接続から閉じます。Repeater の送信にも適用されます。",
+                    "ルータの IP フラッド検出などに引っ掛かる場合に、接続先への接続を抑えます（0 は無制限）。上限に達した通信は空きが出るまで待ち、待っている通信があれば keep-alive で使っていない接続から閉じます。再送信にも適用されます。",
                 )
                 .weak(),
             );
@@ -187,7 +188,7 @@ impl PxApp {
             ui.heading("上流プロキシ");
             ui.label(
                 RichText::new(
-                    "社内プロキシなどを経由して接続先へつなぎます。HTTPS は CONNECT、平文 HTTP は absolute-form で送ります。Repeater の送信と TLS パススルーにも適用されます。",
+                    "社内プロキシなどを経由して接続先へつなぎます。HTTPS は CONNECT、平文 HTTP は absolute-form で送ります。再送信と TLS パススルーにも適用されます。",
                 )
                 .weak(),
             );
@@ -227,7 +228,7 @@ impl PxApp {
             ui.heading("TLS パススルー（復号しないホスト）");
             ui.label(
                 RichText::new(
-                    "ここに書いたホストの HTTPS は復号せず、そのまま中継します。証明書ピンニングで失敗するアプリや、OS の更新など診断対象外の通信に使います。CONNECT のホスト名か SNI が一致すれば対象です（空白・改行区切り、* と ? のワイルドカード、# 以降はコメント）。History には接続の記録だけが残ります。",
+                    "ここに書いたホストの HTTPS は復号せず、そのまま中継します。証明書ピンニングで失敗するアプリや、OS の更新など診断対象外の通信に使います。CONNECT のホスト名か SNI が一致すれば対象です（空白・改行区切り、* と ? のワイルドカード、# 以降はコメント）。ログには接続の記録だけが残ります。",
                 )
                 .weak(),
             );
@@ -241,10 +242,16 @@ impl PxApp {
 
             ui.add_space(16.0);
             ui.separator();
+            if session_section(ui, &mut s.session, self.proxy_ctx.relogin_stopped()) {
+                self.proxy_ctx.allow_relogin();
+            }
+
+            ui.add_space(16.0);
+            ui.separator();
             ui.heading("記録");
             ui.label(
                 RichText::new(
-                    "Body がこの大きさを超えた通信は、転送はそのまま行い、記録は先頭だけにします（メモリと案件フォルダの容量を抑えます）。WebSocket のメッセージにも 1 件ごとに適用されます。Intercept で止めた通信は全体を記録します。",
+                    "Body がこの大きさを超えた通信は、転送はそのまま行い、記録は先頭だけにします（メモリと案件フォルダの容量を抑えます）。WebSocket のメッセージにも 1 件ごとに適用されます。インターセプトで止めた通信は全体を記録します。",
                 )
                 .weak(),
             );
@@ -255,8 +262,8 @@ impl PxApp {
 
             ui.add_space(12.0);
             if ui.button("既定値に戻す").clicked() {
-                // ダミーサーバは別タブで設定するので残す
-                s = ProjectSettings { mock_servers: s.mock_servers.clone(), ..Default::default() };
+                // ダミーサーバと権限チェックは別タブで設定するので残す
+                s = ProjectSettings { mock_servers: s.mock_servers.clone(), access_check: s.access_check.clone(), ..Default::default() };
             }
             ui.label(RichText::new("設定は案件フォルダの settings.toml に保存され、zip エクスポートにも含まれます。").small().weak());
         });

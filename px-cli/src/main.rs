@@ -13,9 +13,6 @@ use px_store::{FlowSource, NewFlow, Project};
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
 
-/// 案件フォルダの目印
-const MANIFEST_FILE: &str = "project.toml";
-
 fn main() -> ExitCode {
     let command = match args::parse(std::env::args().skip(1)) {
         Ok(c) => c,
@@ -34,12 +31,12 @@ fn main() -> ExitCode {
             println!("pxproxy-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Command::Run { project, listen, create, quiet } => run(&project, listen, create, quiet),
-        Command::Export { project, zip } => export(&project, &zip),
-        Command::Import { zip, dest } => import(&zip, &dest),
-        Command::HarExport { project, har } => har_export(&project, &har),
-        Command::HarImport { har, project } => har_import(&har, &project),
-        Command::Ca { out } => ca(out.as_deref()),
+        Command::RunProxy { project, listen, create, quiet } => run_proxy(&project, listen, create, quiet),
+        Command::ExportZip { project, zip } => export_zip(&project, &zip),
+        Command::ImportZip { zip, dest } => import_zip(&zip, &dest),
+        Command::ExportHar { project, har } => export_har(&project, &har),
+        Command::ImportHar { har, project } => import_har(&har, &project),
+        Command::OutputCaCert { out } => output_ca_cert(out.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -50,13 +47,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(dir: &Path, listen: std::net::SocketAddr, create: bool, quiet: bool) -> Result<(), DynError> {
+fn run_proxy(dir: &Path, listen: std::net::SocketAddr, create: bool, quiet: bool) -> Result<(), DynError> {
     // 通信ログは stdout、警告は stderr
     tracing_subscriber::fmt()
         .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
         .with_writer(std::io::stderr)
         .init();
-    let project = if dir.join(MANIFEST_FILE).exists() {
+    let project = if Project::is_project_dir(dir) {
         Project::open(dir, None)?
     } else if create {
         Project::create(dir, None)?
@@ -85,7 +82,7 @@ fn run(dir: &Path, listen: std::net::SocketAddr, create: bool, quiet: bool) -> R
             Ok(None) => {}
             Err(e) => eprintln!("警告: {e}（上流プロキシを使わずに直接つなぎます）"),
         }
-        let _ = ctx.interceptor().set_settings(settings);
+        let _ = ctx.set_settings(settings);
     }
     let count = Arc::new(AtomicU64::new(0));
     let c = count.clone();
@@ -102,7 +99,7 @@ fn run(dir: &Path, listen: std::net::SocketAddr, create: bool, quiet: bool) -> R
         let server = ProxyServer::bind(listen, ctx.clone()).await.map_err(|e| format!("待受に失敗しました ({listen}): {e}"))?;
         eprintln!("pxproxy-cli: {} で待ち受け中（Ctrl+C で終了）", server.local_addr());
         eprintln!("  案件: {}", project.dir().display());
-        eprintln!("  CA  : {}", CertAuthority::default_dir().join("ca.crt").display());
+        eprintln!("  CA  : {}", CertAuthority::default_cert_path().display());
         tokio::signal::ctrl_c().await?;
         server.stop();
         Ok::<_, DynError>(())
@@ -117,7 +114,7 @@ fn run(dir: &Path, listen: std::net::SocketAddr, create: bool, quiet: bool) -> R
 
 /// `200 GET https://example.com/path  12 ms  1.2K`
 fn log_line(f: &NewFlow) -> String {
-    let origin = px_store::codec::origin(&f.scheme, &f.host, f.port);
+    let origin = px_store::url::origin(&f.scheme, &f.host, f.port);
     let status = f.status.map_or_else(|| "ERR".to_string(), |s| s.to_string());
     let mut line = format!(
         "{status:>3} {:<7} {origin}{}  {} ms  {}",
@@ -156,16 +153,19 @@ fn progress(label: &'static str) -> impl FnMut(u64, u64) -> bool {
     }
 }
 
-fn export(dir: &Path, zip: &Path) -> Result<(), DynError> {
-    if !dir.join(MANIFEST_FILE).exists() {
-        return Err(format!("案件がありません: {}", dir.display()).into());
-    }
+/// 案件フォルダでなければエラーにする。
+fn require_project(dir: &Path) -> Result<(), DynError> {
+    if Project::is_project_dir(dir) { Ok(()) } else { Err(format!("案件がありません: {}", dir.display()).into()) }
+}
+
+fn export_zip(dir: &Path, zip: &Path) -> Result<(), DynError> {
+    require_project(dir)?;
     Project::export_dir(dir, zip, &mut progress("エクスポート"))?;
     eprintln!("\nエクスポートしました: {}", zip.display());
     Ok(())
 }
 
-fn import(zip: &Path, dest: &Path) -> Result<(), DynError> {
+fn import_zip(zip: &Path, dest: &Path) -> Result<(), DynError> {
     if dest.exists() {
         return Err(format!("展開先が既に存在します: {}", dest.display()).into());
     }
@@ -174,10 +174,8 @@ fn import(zip: &Path, dest: &Path) -> Result<(), DynError> {
     Ok(())
 }
 
-fn har_export(dir: &Path, har: &Path) -> Result<(), DynError> {
-    if !dir.join(MANIFEST_FILE).exists() {
-        return Err(format!("案件がありません: {}", dir.display()).into());
-    }
+fn export_har(dir: &Path, har: &Path) -> Result<(), DynError> {
+    require_project(dir)?;
     let project = Project::open(dir, None)?;
     let ids = project.reader()?.ids_after(0, &px_store::Filter::default())?;
     project.close();
@@ -186,10 +184,8 @@ fn har_export(dir: &Path, har: &Path) -> Result<(), DynError> {
     Ok(())
 }
 
-fn har_import(har: &Path, dir: &Path) -> Result<(), DynError> {
-    if !dir.join(MANIFEST_FILE).exists() {
-        return Err(format!("案件がありません: {}", dir.display()).into());
-    }
+fn import_har(har: &Path, dir: &Path) -> Result<(), DynError> {
+    require_project(dir)?;
     let project = Project::open(dir, None)?;
     let n = Project::import_har(har, &project.sink(), &mut progress("HAR のインポート"))?;
     project.close();
@@ -197,7 +193,8 @@ fn har_import(har: &Path, dir: &Path) -> Result<(), DynError> {
     Ok(())
 }
 
-fn ca(out: Option<&Path>) -> Result<(), DynError> {
+/// CA 証明書を `out` に保存する（None なら標準出力へ）。
+fn output_ca_cert(out: Option<&Path>) -> Result<(), DynError> {
     let dir = CertAuthority::default_dir();
     let ca = CertAuthority::load_or_create(&dir)?;
     match out {

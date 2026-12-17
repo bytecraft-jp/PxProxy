@@ -9,6 +9,7 @@ brotli-decompressor = "6.0.1"
 crossbeam-channel = "0.5.17"
 flate2 = "1.1.10"
 parking_lot = "0.12.5"
+rayon = "1.11"
 regex = "1.13.1"
 ring = "0.17.14"
 rusqlite = { version = "0.40.2", features = ["bundled", "functions"] }

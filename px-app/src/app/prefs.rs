@@ -101,7 +101,7 @@ impl UiPrefs {
 impl PxApp {
     /// メニューバーの「表示」。
     pub(super) fn view_menu(&mut self, ui: &mut egui::Ui) {
-        let mut p = self.prefs.clone();
+        let mut p = self.ui_prefs.clone();
         ui.label(menu_heading("テーマ"));
         for t in ThemeChoice::ALL {
             ui.radio_value(&mut p.theme, t, t.label());
@@ -114,10 +114,10 @@ impl PxApp {
         if ui.button("既定に戻す").clicked() {
             p = UiPrefs::default();
         }
-        if p != self.prefs {
+        if p != self.ui_prefs {
             p.apply(ui.ctx());
             p.save();
-            self.prefs = p;
+            self.ui_prefs = p;
         }
     }
 }

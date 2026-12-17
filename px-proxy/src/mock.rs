@@ -4,7 +4,7 @@
 use px_store::codec::{url_decode, url_encode};
 use serde::{Deserialize, Serialize};
 
-use crate::rules::glob;
+use crate::settings::glob_matches;
 
 /// 必ず用意するパス
 pub const ROOT_PATH: &str = "/";
@@ -131,7 +131,7 @@ impl MockRoute {
 
     fn matches_path(&self, path: &str) -> bool {
         let p = self.path.trim();
-        !p.is_empty() && glob(p, path)
+        !p.is_empty() && glob_matches(p, path)
     }
 }
 
@@ -146,7 +146,7 @@ pub(crate) struct MockResponse {
 impl MockServer {
     pub fn matches_host(&self, host: &str) -> bool {
         let pattern = self.host.trim();
-        self.enabled && !pattern.is_empty() && glob(&pattern.to_ascii_lowercase(), &host.to_ascii_lowercase())
+        self.enabled && !pattern.is_empty() && glob_matches(&pattern.to_ascii_lowercase(), &host.to_ascii_lowercase())
     }
 
     /// 設定の誤り（UI・CLI に出す）。

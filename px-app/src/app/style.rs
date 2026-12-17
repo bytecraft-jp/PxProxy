@@ -1,7 +1,7 @@
 //! 色と、色を使う小さな部品。
 
 use egui::Color32;
-use px_store::{Highlight, Severity};
+use px_store::{RowColor, Severity};
 
 pub(super) const RED: Color32 = Color32::from_rgb(230, 80, 80);
 pub(super) const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
@@ -20,16 +20,16 @@ pub(super) fn chip(ui: &mut egui::Ui, mask: &mut u32, bit: u32, label: &str) {
 }
 
 /// 行に付ける色。
-pub(super) fn highlight_color(h: Highlight) -> Color32 {
+pub(super) fn row_display_color(h: RowColor) -> Color32 {
     match h {
-        Highlight::Red => Color32::from_rgb(230, 80, 80),
-        Highlight::Orange => Color32::from_rgb(240, 150, 50),
-        Highlight::Yellow => Color32::from_rgb(225, 200, 60),
-        Highlight::Green => Color32::from_rgb(80, 190, 110),
-        Highlight::Cyan => Color32::from_rgb(60, 190, 210),
-        Highlight::Blue => Color32::from_rgb(90, 140, 240),
-        Highlight::Purple => Color32::from_rgb(170, 110, 230),
-        Highlight::Gray => Color32::from_rgb(150, 150, 150),
+        RowColor::Red => Color32::from_rgb(230, 80, 80),
+        RowColor::Orange => Color32::from_rgb(240, 150, 50),
+        RowColor::Yellow => Color32::from_rgb(225, 200, 60),
+        RowColor::Green => Color32::from_rgb(80, 190, 110),
+        RowColor::Cyan => Color32::from_rgb(60, 190, 210),
+        RowColor::Blue => Color32::from_rgb(90, 140, 240),
+        RowColor::Purple => Color32::from_rgb(170, 110, 230),
+        RowColor::Gray => Color32::from_rgb(150, 150, 150),
     }
 }
 

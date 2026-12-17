@@ -1,23 +1,26 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod cli;
-mod codec;
 mod diff;
-mod endpoints;
+mod display_format;
+mod endpoint_stats;
 mod fonts;
 mod graphql;
-mod highlight;
+mod launch_options;
+mod markup;
+mod message_view;
 mod params;
+mod pretty_print;
 mod protobuf;
 mod snippet;
-mod view;
+mod syntax_highlight;
+mod text_codec;
 
 fn main() -> eframe::Result {
-    let opts = match cli::parse(std::env::args().skip(1)) {
+    let opts = match launch_options::parse(std::env::args().skip(1)) {
         Ok(o) if o.help => {
             attach_console();
-            println!("{}", cli::USAGE);
+            println!("{}", launch_options::USAGE);
             return Ok(());
         }
         Ok(o) if o.version => {
@@ -30,13 +33,13 @@ fn main() -> eframe::Result {
             attach_console();
             eprintln!("エラー: {e}
 
-{}", cli::USAGE);
+{}", launch_options::USAGE);
             std::process::exit(2);
         }
     };
 
     // スレッドを増やす前にタイムゾーンを読む（一覧の時刻表示用）
-    view::init_local_offset();
+    display_format::init_local_offset();
 
     use tracing_subscriber::prelude::*;
     // 自前クレートはデバッグビルドで debug まで出す（接続の異常終了理由など）

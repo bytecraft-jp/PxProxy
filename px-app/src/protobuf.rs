@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use crate::view::{decode_content, header_value};
+use px_store::{decode_content, header_value};
 
 /// 入れ子の深さの上限（壊れたデータで深く潜りすぎないように）
 const MAX_DEPTH: usize = 32;

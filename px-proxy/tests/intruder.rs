@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use px_proxy::http1::{BodyKind, Conn};
 use px_proxy::intruder::{AttackPlan, AttackType};
+use px_proxy::response_analysis::ResponseRules;
 use px_proxy::{CertAuthority, Origin, ProxyContext};
 use px_store::{FlowSource, Project};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -139,7 +140,7 @@ async fn concurrency_interval_and_cancellation_close_all_in_flight_connections()
 async fn invalid_requests_report_errors_without_stopping_remaining_attempts() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = context(&tmp);
-    ctx.interceptor().set_settings(px_proxy::ProjectSettings {
+    ctx.set_settings(px_proxy::ProjectSettings {
         mock_servers: vec![px_proxy::MockServer {
             host: "test.invalid".into(),
             ..Default::default()
@@ -166,4 +167,41 @@ async fn invalid_requests_report_errors_without_stopping_remaining_attempts() {
     let good = results.recv().await.unwrap();
     assert!(bad.error.is_some() && bad.flow_id.is_none());
     assert_eq!((good.number, good.status, good.error), (2, Some(200), None));
+}
+
+#[tokio::test]
+async fn baseline_is_sent_first_and_responses_are_analyzed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = context(&tmp);
+    ctx.set_settings(px_proxy::ProjectSettings {
+        mock_servers: vec![px_proxy::MockServer {
+            host: "app.test".into(),
+            routes: vec![px_proxy::MockRoute { body: "<p>hello {{query.q}}</p>".into(), ..Default::default() }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let rules = ResponseRules { extract: "hello ([^<]+)".into(), ..Default::default() };
+    let plan = AttackPlan::new(
+        Origin::parse("http://app.test").unwrap(),
+        "GET /?q=§bob§ HTTP/1.1\nHost: app.test\n\n".into(),
+        None,
+        vec![vec!["alice".into(), "%3Cb%3Ex%3C/b%3E".into()]],
+        AttackType::Sniper,
+        true,
+    )
+    .unwrap()
+    .with_analysis(rules.compile().unwrap(), true);
+    let (_cancel, rx) = watch::channel(false);
+    let (tx, mut received) = mpsc::unbounded_channel();
+    plan.run(ctx, 1, Duration::ZERO, rx, |r| tx.send(r).unwrap()).await.unwrap();
+    let baseline = received.recv().await.unwrap();
+    assert_eq!((baseline.number, baseline.status, baseline.payloads.len()), (0, Some(200), 0));
+    let plain = received.recv().await.unwrap().analysis.unwrap();
+    assert!(!plain.needs_review && plain.reflection.is_some(), "{plain:?}");
+    assert_eq!(plain.extracted, ["alice"]);
+    let raw = received.recv().await.unwrap().analysis.unwrap();
+    assert!(raw.needs_review);
+    assert_eq!(raw.reflection.unwrap().raw, "<>");
+    assert!(received.try_recv().is_err(), "基準は 1 件だけ知らせる");
 }

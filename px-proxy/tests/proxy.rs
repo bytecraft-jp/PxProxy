@@ -136,7 +136,7 @@ async fn hosts_override_connects_to_given_address() {
     let ctx = ProxyContext::new(ca).unwrap();
     // .invalid は DNS で引けないので、hosts が効かなければ接続に失敗する
     let settings = px_proxy::ProjectSettings { hosts: "127.0.0.1 *.pinned.invalid".into(), ..Default::default() };
-    ctx.interceptor().set_settings(settings);
+    ctx.set_settings(settings);
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), ctx).await.unwrap();
 
     let port = upstream(None).await;
@@ -147,9 +147,9 @@ async fn hosts_override_connects_to_given_address() {
     assert_eq!(body, b"GET /h body=");
 }
 
-async fn wait_pending(ctx: &ProxyContext, n: usize) -> Vec<Arc<px_proxy::Held>> {
+async fn wait_held(ctx: &ProxyContext, n: usize) -> Vec<Arc<px_proxy::HeldMessage>> {
     for _ in 0..200 {
-        let p = ctx.interceptor().pending();
+        let p = ctx.interceptor().held_messages();
         if p.len() >= n {
             return p;
         }
@@ -181,7 +181,7 @@ async fn intercept_edit_drop_and_disable() {
         )
         .await
     });
-    let held = wait_pending(&ctx, 1).await;
+    let held = wait_held(&ctx, 1).await;
     assert_eq!(held[0].direction, Direction::Request);
     assert_eq!(held[0].body, b"abc");
     // エディタは LF 改行・Content-Length 未修正の状態で返してくる
@@ -190,7 +190,7 @@ async fn intercept_edit_drop_and_disable() {
         held[0].id,
         Decision::Forward { edited: Some((edited_head, b"hello world".to_vec())), intercept_response: true },
     ));
-    let held = wait_pending(&ctx, 1).await;
+    let held = wait_held(&ctx, 1).await;
     assert_eq!(held[0].direction, Direction::Response);
     assert_eq!(held[0].body, b"POST /edited body=hello world", "upstream saw edited request");
     let res_head = String::from_utf8(held[0].head.clone()).unwrap().replace("200 OK", "201 Created");
@@ -206,7 +206,7 @@ async fn intercept_edit_drop_and_disable() {
         let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
         roundtrip(&mut c, &format!("GET http://127.0.0.1:{port}/drop HTTP/1.1\r\nHost: x\r\n\r\n")).await
     });
-    let held = wait_pending(&ctx, 1).await;
+    let held = wait_held(&ctx, 1).await;
     ctx.interceptor().resolve(held[0].id, Decision::Drop);
     assert_eq!(client.await.unwrap().0, 502);
 
@@ -215,7 +215,7 @@ async fn intercept_edit_drop_and_disable() {
         let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
         roundtrip(&mut c, &format!("GET http://127.0.0.1:{port}/pass HTTP/1.1\r\nHost: x\r\n\r\n")).await
     });
-    wait_pending(&ctx, 1).await;
+    wait_held(&ctx, 1).await;
     ctx.interceptor().set_enabled(false);
     assert_eq!(client.await.unwrap(), (200, b"GET /pass body=".to_vec()));
 
@@ -248,7 +248,7 @@ async fn flow_is_recorded_even_if_client_left_while_held() {
 
     let mut s = TcpStream::connect(proxy.local_addr()).await.unwrap();
     s.write_all(format!("GET http://127.0.0.1:{port}/gone HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
-    let held = wait_pending(&ctx, 1).await;
+    let held = wait_held(&ctx, 1).await;
     drop(s); // クライアントが待ちきれずに切断
     // 同一ホストの別リクエストで切断を確実に検知させるのではなく、そのまま Forward する
     ctx.interceptor().resolve(held[0].id, px_proxy::Decision::FORWARD);
@@ -290,13 +290,13 @@ async fn intercept_over_https_records_flow() {
         let mut c = Conn::new(tls);
         roundtrip(&mut c, "POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nuser").await
     });
-    let held = wait_pending(&ctx, 1).await;
+    let held = wait_held(&ctx, 1).await;
     let text = String::from_utf8(held[0].head.clone()).unwrap();
     ctx.interceptor().resolve(
         held[0].id,
         px_proxy::Decision::Forward { edited: Some((text.into_bytes(), b"admin".to_vec())), intercept_response: true },
     );
-    let held = wait_pending(&ctx, 1).await;
+    let held = wait_held(&ctx, 1).await;
     ctx.interceptor().resolve(held[0].id, px_proxy::Decision::FORWARD);
     assert_eq!(client.await.unwrap(), (200, b"POST /post body=admin".to_vec()));
     let reader = wait_count(&project, 1).await;
@@ -319,7 +319,7 @@ async fn broken_edit_is_recorded_with_error() {
         let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
         roundtrip(&mut c, &format!("GET http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: x\r\n\r\n")).await
     });
-    let held = wait_pending(&ctx, 1).await;
+    let held = wait_held(&ctx, 1).await;
     ctx.interceptor().resolve(
         held[0].id,
         px_proxy::Decision::Forward { edited: Some((b"GET /x\n".to_vec(), Vec::new())), intercept_response: false },
@@ -342,28 +342,28 @@ async fn repeater_sends_edited_request_and_records_it() {
     let origin = px_proxy::Origin::parse(&format!("http://127.0.0.1:{port}")).unwrap();
 
     // LF 改行・古い Content-Length のままでも直して送る
-    let req = px_proxy::RepeatRequest {
+    let req = px_proxy::OutgoingRequest {
         origin: origin.clone(),
         head: b"POST /r?q=1 HTTP/1.1\nHost: 127.0.0.1\nContent-Length: 1\n\n".to_vec(),
         body: b"edited".to_vec(),
         fix_content_length: true,
     };
-    let flow = ctx.repeat(req).await.unwrap();
+    let flow = ctx.send_and_record(req, px_store::FlowSource::Repeater).await.unwrap().0;
     assert_eq!(flow.error, None);
     assert_eq!(flow.status, Some(200));
     assert_eq!(flow.res_body, b"POST /r?q=1 body=edited");
     assert!(flow.req_head.ends_with(b"Content-Length: 6\r\n\r\n"), "{}", String::from_utf8_lossy(&flow.req_head));
 
     // 解析できないヘッドは送らない
-    let bad = px_proxy::RepeatRequest { origin: origin.clone(), head: b"\x01\n\n".to_vec(), body: Vec::new(), fix_content_length: true };
-    assert!(ctx.repeat(bad).await.is_err());
+    let bad = px_proxy::OutgoingRequest { origin: origin.clone(), head: b"\x01\n\n".to_vec(), body: Vec::new(), fix_content_length: true };
+    assert!(ctx.send_and_record(bad, px_store::FlowSource::Repeater).await.is_err());
 
     // 接続できなければエラー付きで記録する
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead = px_proxy::Origin::parse(&format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port())).unwrap();
     drop(closed);
-    let req = px_proxy::RepeatRequest { origin: dead, head: b"GET / HTTP/1.1\r\n\r\n".to_vec(), body: Vec::new(), fix_content_length: true };
-    assert!(ctx.repeat(req).await.unwrap().error.is_some());
+    let req = px_proxy::OutgoingRequest { origin: dead, head: b"GET / HTTP/1.1\r\n\r\n".to_vec(), body: Vec::new(), fix_content_length: true };
+    assert!(ctx.send_and_record(req, px_store::FlowSource::Repeater).await.unwrap().0.error.is_some());
 
     let reader = wait_count(&project, 2).await;
     let ids = reader.ids_after(0, &Filter::default()).unwrap();
@@ -374,8 +374,8 @@ async fn repeater_sends_edited_request_and_records_it() {
     assert!(d.timing.is_some_and(|t| t.connect_us.is_some()), "Repeater も内訳を測る");
 
     // Intruder として送ると、その発生元と記録した ID が返る
-    let req = px_proxy::RepeatRequest { origin, head: b"GET /i HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(), body: Vec::new(), fix_content_length: true };
-    let (flow, id) = ctx.send_recorded(req, px_store::FlowSource::Intruder).await.unwrap();
+    let req = px_proxy::OutgoingRequest { origin, head: b"GET /i HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(), body: Vec::new(), fix_content_length: true };
+    let (flow, id) = ctx.send_and_record(req, px_store::FlowSource::Intruder).await.unwrap();
     assert_eq!(flow.source, px_store::FlowSource::Intruder);
     let reader = wait_count(&project, 3).await;
     let d = reader.detail(id.expect("recorded")).unwrap().unwrap();
@@ -438,7 +438,7 @@ async fn upstream_pointing_back_to_proxy_is_refused() {
     let ca = Arc::new(CertAuthority::load_or_create(tmp.path().join("ca")).unwrap());
     let ctx = ProxyContext::new(ca).unwrap();
     // OS の hosts ファイルで 127.0.0.1 に向けた状態を、案件の hosts で再現する
-    ctx.interceptor().set_settings(px_proxy::ProjectSettings { hosts: "127.0.0.1 loop.invalid".into(), ..Default::default() });
+    ctx.set_settings(px_proxy::ProjectSettings { hosts: "127.0.0.1 loop.invalid".into(), ..Default::default() });
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), ctx).await.unwrap();
     let port = proxy.local_addr().port();
 
@@ -457,7 +457,7 @@ async fn connection_limit_reclaims_idle_upstream() {
     let ca = Arc::new(CertAuthority::load_or_create(tmp.path().join("ca")).unwrap());
     let ctx = ProxyContext::new(ca).unwrap();
     let limits = px_proxy::ConnectionLimits { max_connections: 1, max_new_per_sec: 0 };
-    ctx.interceptor().set_settings(px_proxy::ProjectSettings { limits, ..Default::default() });
+    ctx.set_settings(px_proxy::ProjectSettings { limits, ..Default::default() });
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), ctx).await.unwrap();
     let up = upstream(None).await;
 
@@ -488,7 +488,7 @@ async fn setup(settings: px_proxy::ProjectSettings) -> (tempfile::TempDir, Arc<C
     let project = Project::create(tmp.path().join("x.pxproj"), None).unwrap();
     let ctx = ProxyContext::new(ca.clone()).unwrap();
     ctx.set_sink(Some(project.sink()));
-    assert_eq!(ctx.interceptor().set_settings(settings), None);
+    assert_eq!(ctx.set_settings(settings), None);
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), ctx.clone()).await.unwrap();
     (tmp, ca, project, ctx, proxy)
 }
@@ -759,13 +759,13 @@ async fn mock_server_answers_without_upstream() {
     assert_eq!((st, body.as_slice()), (201, &b"{\"ok\":true}"[..]));
 
     // --- Repeater もダミーサーバが応答する
-    let flow = ctx
-        .repeat(px_proxy::RepeatRequest {
+    let (flow, _) = ctx
+        .send_and_record(px_proxy::OutgoingRequest {
             origin: px_proxy::Origin::parse("https://www.mock.invalid").unwrap(),
             head: b"GET /api HTTP/1.1\r\nHost: www.mock.invalid\r\n\r\n".to_vec(),
             body: Vec::new(),
             fix_content_length: true,
-        })
+        }, px_store::FlowSource::Repeater)
         .await
         .unwrap();
     assert_eq!((flow.status, flow.error), (Some(201), None));

@@ -1,21 +1,32 @@
 //! 検出タブ: パッシブチェックの結果を、チェックの種類とホストでまとめて表示する。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use egui::{Align, Layout, RichText};
 use egui_extras::{Column, TableBuilder};
 use px_store::{Finding, FindingGroup, Severity, passive};
 
-use super::export::{self, CopyAs};
+use super::flow_menu::{MenuContext, flow_menu};
 use super::style::{severity_color, status_color};
 use super::PxApp;
+
+struct FindingsDelta {
+    upto: i64,
+    groups: Vec<FindingGroup>,
+    items: Vec<Finding>,
+    progress: (i64, i64),
+}
 
 /// 記録が続いている間に一覧を読み直す間隔
 const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
-pub(super) struct Findings {
+pub(super) struct FindingsState {
+    upto: i64,
+    items_upto: i64,
+    loading: Option<Receiver<px_store::Result<FindingsDelta>>>,
     groups: Vec<FindingGroup>,
     /// 記録が増えた（読み直しが要る）
     pub(super) dirty: bool,
@@ -25,18 +36,52 @@ pub(super) struct Findings {
     selected: Option<(String, String)>,
     items: Vec<Finding>,
     /// この detail の検出だけを表示する
-    filter: Option<String>,
+    detail_filter: Option<String>,
     /// パッシブチェックの進み具合 (調べ終えた数, 全体)
     progress: (i64, i64),
 }
 
-impl Findings {
+impl FindingsState {
+    #[cfg(test)]
+    pub(super) fn loaded(&self) -> bool {
+        self.loading.is_none() && !self.dirty
+    }
+
     pub(super) fn clear(&mut self) {
         *self = Self { dirty: true, ..Self::default() };
     }
 
-    /// 間隔を待たずに次の描画で読み直す。
+    fn merge(&mut self, delta: FindingsDelta) {
+        if self.upto == 0 {
+            self.groups = delta.groups;
+        } else if !delta.groups.is_empty() {
+            let mut groups: HashMap<_, _> = self.groups.drain(..).map(|g| ((g.check.clone(), g.host.clone()), g)).collect();
+            for g in delta.groups {
+                groups
+                    .entry((g.check.clone(), g.host.clone()))
+                    .and_modify(|old| {
+                        old.flows += g.flows;
+                        old.severity = old.severity.max(g.severity);
+                    })
+                    .or_insert(g);
+            }
+            self.groups = groups.into_values().collect();
+            self.groups.sort_unstable_by(|a, b| {
+                b.severity.cmp(&a.severity).then_with(|| a.check.cmp(&b.check)).then_with(|| a.host.cmp(&b.host))
+            });
+        }
+        self.upto = delta.upto;
+        self.items_upto = delta.upto;
+        self.items.extend(delta.items);
+        self.progress = delta.progress;
+    }
+
     pub(super) fn reload(&mut self) {
+        self.loading = None;
+        self.upto = 0;
+        self.items_upto = 0;
+        self.items.clear();
+        self.groups.clear();
         self.dirty = true;
         self.loaded_at = None;
     }
@@ -46,32 +91,54 @@ impl PxApp {
     /// 表示中なら、記録が増えた分を（間隔を空けて）読み直す。
     pub(super) fn refresh_findings(&mut self, ctx: &egui::Context) {
         let f = &mut self.findings;
+        if let Some(rx) = &f.loading {
+            match rx.try_recv() {
+                Ok(Ok(delta)) => f.merge(delta),
+                Ok(Err(e)) => self.status_message = format!("検出の読み込みに失敗: {e}"),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.status_message = "検出の集計が中断されました".into(),
+            }
+            f.loading = None;
+        }
         if !f.dirty {
             return;
         }
         if let Some(at) = f.loaded_at
             && at.elapsed() < RELOAD_INTERVAL
         {
-            ctx.request_repaint_after(RELOAD_INTERVAL - at.elapsed());
+            ctx.request_repaint_after(RELOAD_INTERVAL.saturating_sub(at.elapsed()));
             return;
         }
-        let Some(reader) = &self.reader else { return };
+        let Some(project) = &self.project else { return };
+        let reader = project.reader();
+        let scope = self.settings.scope.clone();
+        let (after, items_after, scoped) = (f.upto, f.items_upto, f.in_scope_only);
+        let selected = f.selected.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        f.loading = Some(rx);
         f.dirty = false;
         f.loaded_at = Some(Instant::now());
-        let loaded = (|| -> px_store::Result<()> {
-            f.groups = reader.finding_groups(f.in_scope_only)?;
-            f.progress = reader.passive_progress()?;
-            if let Some((check, host)) = &f.selected {
-                f.items = reader.findings_in(check, host)?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = loaded {
-            self.status = format!("検出の読み込みに失敗: {e}");
-        }
+        let ctx = ctx.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = (|| -> px_store::Result<FindingsDelta> {
+                let reader = reader?;
+                if scoped {
+                    reader.set_scope(move |host, path| scope.contains(host, path))?;
+                }
+                let upto = reader.passive_upto()?;
+                let groups = reader.finding_groups_between(scoped, after, upto)?;
+                let items = match selected {
+                    Some((check, host)) => reader.findings_between(&check, &host, scoped, items_after, upto)?,
+                    None => Vec::new(),
+                };
+                Ok(FindingsDelta { upto, groups, items, progress: reader.passive_progress()? })
+            })();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
 
-    pub(super) fn findings_list(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn finding_groups_panel(&mut self, ui: &mut egui::Ui) {
         let f = &mut self.findings;
         let mut select = None;
         let mut rescan = false;
@@ -82,8 +149,7 @@ impl PxApp {
                 .on_hover_text("「診断対象 / ルール」タブで設定したホスト・パスの検出だけを表示")
                 .changed()
             {
-                f.dirty = true;
-                f.loaded_at = None;
+                f.reload();
             }
             if ui.button("再スキャン").on_hover_text("記録済みの通信をすべて調べ直します").clicked() {
                 rescan = true;
@@ -120,21 +186,23 @@ impl PxApp {
             }
         });
         if let Some(sel) = select {
+            f.loading = None;
+            f.items_upto = 0;
             f.selected = Some(sel);
             f.items.clear();
-            f.filter = None;
+            f.detail_filter = None;
             f.dirty = true;
             f.loaded_at = None;
         }
         if rescan && let Some(p) = &self.project {
             p.sink().rescan_passive();
-            self.status = "パッシブチェックをやり直しています".into();
+            self.status_message = "パッシブチェックをやり直しています".into();
             self.findings.dirty = true;
             self.findings.loaded_at = None;
         }
     }
 
-    pub(super) fn findings_items(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn finding_flows_table(&mut self, ui: &mut egui::Ui) {
         let Some((check_id, host)) = self.findings.selected.clone() else {
             ui.centered_and_justified(|ui| ui.label(RichText::new("左の一覧から検出を選ぶと、該当する通信を表示します").weak()));
             return;
@@ -156,30 +224,27 @@ impl PxApp {
             ui.add_space(4.0);
             self.tech_reasons(ui);
         }
-        if let Some(detail) = &self.findings.filter {
+        if let Some(detail) = &self.findings.detail_filter {
             let mut clear = false;
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("絞り込み: {detail}")).strong());
                 clear = ui.small_button("解除").clicked();
             });
             if clear {
-                self.findings.filter = None;
+                self.findings.detail_filter = None;
             }
         }
         ui.add_space(4.0);
 
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
         let mut clicked = None;
-        let mut to_repeater = None;
-        let mut to_intruder = None;
-        let mut to_comparer = None;
-        let mut to_copy: Option<(i64, CopyAs)> = None;
+        let mut flow_action = None;
         let items = &self.findings.items;
-        let filter = self.findings.filter.as_ref();
+        let filter = self.findings.detail_filter.as_ref();
         let shown: Vec<&Finding> = items.iter().filter(|f| filter.is_none_or(|d| f.detail == *d)).collect();
         let reader = self.reader.as_ref();
         let cache = &mut self.history.cache;
-        let selected = self.selected;
+        let selected = self.selected_flow_id;
         ui.style_mut().interaction.selectable_labels = false;
         TableBuilder::new(ui)
             .id_salt("finding_items")
@@ -231,35 +296,17 @@ impl PxApp {
                         clicked = Some(f.flow_id);
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Repeater に送る").clicked() {
-                            to_repeater = Some(f.flow_id);
+                        if let Some(action) = flow_menu(ui, f.flow_id, MenuContext::RelatedFlow) {
+                            flow_action = Some(action);
                         }
-                        if ui.button("Intruder に送る").clicked() {
-                            to_intruder = Some(f.flow_id);
-                        }
-                        if ui.button("Comparer に送る").clicked() {
-                            to_comparer = Some(f.flow_id);
-                        }
-                        let mut copy = None;
-                        export::copy_menu(ui, &mut copy);
-                        to_copy = copy.map(|c| (f.flow_id, c)).or(to_copy);
                     });
                 });
             });
         if let Some(id) = clicked {
-            self.select(id);
+            self.select_flow(id);
         }
-        if let Some(id) = to_repeater {
-            self.send_to_repeater(id);
-        }
-        if let Some(id) = to_intruder {
-            self.send_to_intruder(id);
-        }
-        if let Some(id) = to_comparer {
-            self.send_to_comparer(id);
-        }
-        if let Some((id, what)) = to_copy {
-            self.copy_request(id, what);
+        if let Some(action) = flow_action {
+            action.apply(self);
         }
     }
 
@@ -313,7 +360,7 @@ impl PxApp {
                             } else {
                                 ui.label("");
                             }
-                            let on = f.filter.as_deref() == Some(*detail);
+                            let on = f.detail_filter.as_deref() == Some(*detail);
                             if ui.selectable_label(on, RichText::new(*reason).monospace()).on_hover_text("この理由の通信だけを表示").clicked() {
                                 toggle = Some((!on).then(|| detail.to_string()));
                             }
@@ -324,7 +371,7 @@ impl PxApp {
                 });
             });
         if let Some(filter) = toggle {
-            self.findings.filter = filter;
+            self.findings.detail_filter = filter;
         }
     }
 }

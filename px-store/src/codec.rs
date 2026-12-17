@@ -1,4 +1,4 @@
-//! 各クレートで使う小さな変換（Base64・URL デコード・オリジンの表記）。
+//! 各クレートで使う小さな変換（Base64・URL エンコード / デコード・16 進の 1 桁）。
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -55,7 +55,7 @@ pub fn url_decode(s: &[u8]) -> Vec<u8> {
     let mut i = 0;
     while i < s.len() {
         match s[i] {
-            b'%' if i + 2 < s.len() => match (hex_val(s[i + 1]), hex_val(s[i + 2])) {
+            b'%' if i + 2 < s.len() => match (hex_digit_value(s[i + 1]), hex_digit_value(s[i + 2])) {
                 (Some(h), Some(l)) => {
                     out.push(h << 4 | l);
                     i += 3;
@@ -84,20 +84,9 @@ pub fn url_encode(s: &[u8], all: bool) -> String {
     out
 }
 
-fn hex_val(b: u8) -> Option<u8> {
+/// 16 進の 1 桁の値。
+pub fn hex_digit_value(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
-}
-
-/// Host ヘッダの形の `example.com`・`[::1]:8080`（`scheme` の既定のポートは省く）。
-pub fn authority(scheme: &str, host: &str, port: u16) -> String {
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
-    if port == default_port { host } else { format!("{host}:{port}") }
-}
-
-/// `https://example.com`・`http://[::1]:8080` のような表記（既定のポートは省く）。
-pub fn origin(scheme: &str, host: &str, port: u16) -> String {
-    format!("{scheme}://{}", authority(scheme, host, port))
 }
 
 #[cfg(test)]
@@ -126,13 +115,5 @@ mod tests {
         assert_eq!(url_encode(b"ab", true), "%61%62");
         assert_eq!(url_decode(b"a%20b+c%e3%81%82%zz%"), "a b cあ%zz%".as_bytes());
         assert_eq!(url_decode(b"%4"), b"%4");
-    }
-
-    #[test]
-    fn origins() {
-        assert_eq!(authority("http", "example.com", 80), "example.com");
-        assert_eq!(origin("https", "example.com", 443), "https://example.com");
-        assert_eq!(origin("http", "example.com", 443), "http://example.com:443");
-        assert_eq!(origin("http", "::1", 8080), "http://[::1]:8080");
     }
 }

@@ -9,8 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::oneshot;
 
-use crate::rules::{CompiledRules, ProjectSettings};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Request,
@@ -19,7 +17,7 @@ pub enum Direction {
 
 /// 停止中のメッセージ。Body は Transfer-Encoding を外したもの。
 #[derive(Debug)]
-pub struct Held {
+pub struct HeldMessage {
     pub id: u64,
     pub direction: Direction,
     pub scheme: &'static str,
@@ -43,26 +41,24 @@ impl Decision {
     pub const FORWARD: Decision = Decision::Forward { edited: None, intercept_response: false };
 }
 
-type Notify = Arc<dyn Fn() + Send + Sync>;
+type ChangeListener = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Interceptor {
     enabled: AtomicBool,
-    rules: RwLock<Arc<CompiledRules>>,
-    queue: Mutex<VecDeque<(Arc<Held>, oneshot::Sender<Decision>)>>,
+    queue: Mutex<VecDeque<(Arc<HeldMessage>, oneshot::Sender<Decision>)>>,
     next_id: AtomicU64,
-    version: AtomicU64,
-    notify: RwLock<Option<Notify>>,
+    queue_version: AtomicU64,
+    on_change: RwLock<Option<ChangeListener>>,
 }
 
 impl Default for Interceptor {
     fn default() -> Self {
         Self {
             enabled: AtomicBool::new(false),
-            rules: RwLock::new(Arc::new(CompiledRules::compile(ProjectSettings::default()).0)),
             queue: Mutex::new(VecDeque::new()),
             next_id: AtomicU64::new(1),
-            version: AtomicU64::new(0),
-            notify: RwLock::new(None),
+            queue_version: AtomicU64::new(0),
+            on_change: RwLock::new(None),
         }
     }
 }
@@ -78,43 +74,28 @@ impl Interceptor {
         if !on {
             self.forward_all();
         }
-        self.bump();
-    }
-
-    /// 設定を反映する。正規表現が不正ならそのエラーを返す（その条件だけ無効）。
-    pub fn set_settings(&self, settings: ProjectSettings) -> Option<String> {
-        let (compiled, err) = CompiledRules::compile(settings);
-        *self.rules.write() = Arc::new(compiled);
-        err
-    }
-
-    pub fn rules(&self) -> Arc<CompiledRules> {
-        self.rules.read().clone()
+        self.notify_change();
     }
 
     /// キューが変化したとき（停止・解除）に呼ばれる。UI の再描画用。
-    pub fn set_notify(&self, f: Option<Notify>) {
-        *self.notify.write() = f;
+    pub fn set_change_listener(&self, f: Option<ChangeListener>) {
+        *self.on_change.write() = f;
     }
 
     /// キューの変化を検出するためのカウンタ。
-    pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
+    pub fn queue_version(&self) -> u64 {
+        self.queue_version.load(Ordering::Acquire)
     }
 
     /// 停止中の一覧（古い順）。接続が切れて待ち手がいないものは取り除く。
-    pub fn pending(&self) -> Vec<Arc<Held>> {
+    pub fn held_messages(&self) -> Vec<Arc<HeldMessage>> {
         let mut q = self.queue.lock();
         let before = q.len();
         q.retain(|(_, tx)| !tx.is_closed());
         if q.len() != before {
-            self.version.fetch_add(1, Ordering::AcqRel);
+            self.queue_version.fetch_add(1, Ordering::AcqRel);
         }
         q.iter().map(|(h, _)| h.clone()).collect()
-    }
-
-    pub fn pending_count(&self) -> usize {
-        self.queue.lock().len()
     }
 
     /// 判断を返す。既に解除済み/切断済みなら false。
@@ -123,7 +104,7 @@ impl Interceptor {
             let mut q = self.queue.lock();
             q.iter().position(|(h, _)| h.id == id).and_then(|i| q.remove(i))
         };
-        self.bump();
+        self.notify_change();
         match entry {
             Some((_, tx)) => tx.send(decision).is_ok(),
             None => false,
@@ -135,22 +116,22 @@ impl Interceptor {
         for (_, tx) in drained {
             let _ = tx.send(Decision::FORWARD);
         }
-        self.bump();
+        self.notify_change();
     }
 
     /// 呼び出し元の接続タスクを、判断が来るまで待たせる。
-    pub(crate) async fn hold(&self, mut held: Held) -> Decision {
+    pub(crate) async fn hold(&self, mut held: HeldMessage) -> Decision {
         held.id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.queue.lock().push_back((Arc::new(held), tx));
-        self.bump();
+        self.notify_change();
         // 送信側が捨てられた（キュー破棄など）場合は無変更で通す
         rx.await.unwrap_or(Decision::FORWARD)
     }
 
-    fn bump(&self) {
-        self.version.fetch_add(1, Ordering::AcqRel);
-        if let Some(n) = self.notify.read().as_ref() {
+    fn notify_change(&self) {
+        self.queue_version.fetch_add(1, Ordering::AcqRel);
+        if let Some(n) = self.on_change.read().as_ref() {
             n();
         }
     }

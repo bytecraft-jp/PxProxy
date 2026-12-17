@@ -16,7 +16,7 @@ const MIN_BASE64: usize = 12;
 
 impl Found {
     /// `value` がシリアライズ形式のデータか調べる。`place` は見つかった場所（「パラメータ data」など）。
-    pub(super) fn serialized(&mut self, place: &str, value: &[u8]) {
+    pub(super) fn check_serialized(&mut self, place: &str, value: &[u8]) {
         match kind_of(value) {
             Some((kind, None)) => self.add(SERIALIZED_OBJECT, format!("{place}: {kind}")),
             Some((kind, Some(encoding))) => self.add(SERIALIZED_OBJECT, format!("{place}: {kind}（{encoding}）")),

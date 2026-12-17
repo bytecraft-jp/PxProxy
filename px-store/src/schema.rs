@@ -1,9 +1,10 @@
 use rusqlite::{Connection, params};
 
 use crate::Result;
-use crate::classify::{classify, content_type};
+use crate::classify::classify;
+use crate::headers::content_type;
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// 接続設定。journal_mode の変更は書き込み接続でのみ行う。
 pub fn tune(conn: &Connection, writable: bool) -> Result<()> {
@@ -94,6 +95,15 @@ pub fn migrate(conn: &Connection) -> Result<()> {
              ALTER TABLE flows ADD COLUMN t_wait INTEGER;
              ALTER TABLE flows ADD COLUMN t_receive INTEGER;
              PRAGMA user_version = 6;
+             COMMIT;",
+        )?;
+    }
+    if version < 7 {
+        // HAR の HTTP/2 情報を、再送用の HTTP/1.x データと分けて保持する。
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE flows ADD COLUMN har_h2 INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 7;
              COMMIT;",
         )?;
     }

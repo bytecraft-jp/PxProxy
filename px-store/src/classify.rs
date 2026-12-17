@@ -1,5 +1,7 @@
 //! フローの種類（HTML / XHR / 画像 …）の判定。一覧のフィルタに使う。
 
+use crate::headers::header_value;
+
 /// 種類。値はビットマスクのビット位置として使うので変更しないこと。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -48,25 +50,10 @@ impl FlowKind {
     }
 }
 
-fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    head.lines().skip(1).find_map(|line| {
-        let (n, v) = line.split_once(':')?;
-        n.trim().eq_ignore_ascii_case(name).then(|| v.trim())
-    })
-}
-
-/// レスポンスの Content-Type（パラメータを除いた小文字）。
-pub fn content_type(res_head: Option<&[u8]>) -> Option<String> {
-    let head = String::from_utf8_lossy(res_head?);
-    let v = header(&head, "content-type")?;
-    let mime = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    (!mime.is_empty()).then_some(mime)
-}
-
 /// 判定順: Sec-Fetch-Dest → X-Requested-With → Content-Type → 拡張子。
 pub fn classify(target: &str, req_head: &[u8], content_type: Option<&str>) -> FlowKind {
     let req = String::from_utf8_lossy(req_head);
-    let dest = header(&req, "sec-fetch-dest").map(str::to_ascii_lowercase);
+    let dest = header_value(&req, "sec-fetch-dest").map(str::to_ascii_lowercase);
     match dest.as_deref() {
         Some("document" | "iframe" | "frame") => return FlowKind::Html,
         Some("script" | "worker" | "sharedworker" | "serviceworker") => return FlowKind::Script,
@@ -76,7 +63,7 @@ pub fn classify(target: &str, req_head: &[u8], content_type: Option<&str>) -> Fl
         Some("audio" | "video" | "track") => return FlowKind::Media,
         _ => {}
     }
-    if header(&req, "x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+    if header_value(&req, "x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
         || dest.as_deref() == Some("empty")
     {
         return FlowKind::Xhr;
@@ -113,6 +100,7 @@ pub fn classify(target: &str, req_head: &[u8], content_type: Option<&str>) -> Fl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::headers::content_type;
 
     #[test]
     fn classify_order() {

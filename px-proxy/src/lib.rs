@@ -1,29 +1,34 @@
 //! HTTP/1.1 MITM プロキシ。キャプチャしたフローは `px_store::FlowSink` へ送る。
 
+pub mod access_check;
 pub mod ca;
+mod connection_limiter;
 pub mod http1;
 pub mod intercept;
 pub mod intruder;
-mod limit;
 pub mod mock;
-mod repeater;
-pub mod rules;
+mod request_edit;
+mod request_sender;
+pub mod response_analysis;
 mod server;
+pub mod session;
+pub mod settings;
 mod tls;
-mod ws;
+mod websocket;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 use px_store::{FlowSink, NewFlow};
+use settings::CompiledSettings;
 use thiserror::Error;
 
 pub use ca::CertAuthority;
-pub use intercept::{Decision, Direction, Held, Interceptor};
+pub use intercept::{Decision, Direction, HeldMessage, Interceptor};
 pub use mock::{MockRoute, MockServer};
-pub use repeater::{Origin, RepeatRequest};
-pub use rules::{
+pub use request_sender::{Origin, OutgoingRequest};
+pub use settings::{
     ConnectionLimits, DEFAULT_MAX_RECORD_BODY_MB, HostEntry, InterceptRules, ProjectSettings, Scope, ScopeRule,
     UpstreamProxy, parse_host_list, parse_hosts,
 };
@@ -61,7 +66,11 @@ pub struct ProxyContext {
     sink: RwLock<Option<FlowSink>>,
     observer: RwLock<Option<FlowObserver>>,
     interceptor: Interceptor,
-    limiter: Arc<limit::Limiter>,
+    /// 案件の設定（判定用にコンパイル済み）
+    settings: RwLock<Arc<CompiledSettings>>,
+    /// 再送信・連続送信のセッション維持で引き継ぐ値
+    session: session::SessionState,
+    limiter: Arc<connection_limiter::ConnectionLimiter>,
     /// 待ち受け中のアドレス（上流が自分自身に向いていないかの判定に使う）
     listeners: RwLock<Vec<SocketAddr>>,
 }
@@ -74,6 +83,8 @@ impl ProxyContext {
             sink: RwLock::new(None),
             observer: RwLock::new(None),
             interceptor: Interceptor::default(),
+            settings: RwLock::new(Arc::new(CompiledSettings::compile(ProjectSettings::default()).0)),
+            session: session::SessionState::default(),
             limiter: Arc::default(),
             listeners: RwLock::new(Vec::new()),
         }))
@@ -98,7 +109,23 @@ impl ProxyContext {
         &self.interceptor
     }
 
+    /// 案件の設定を反映する。正規表現が不正ならそのエラーを返す（その条件だけ無効）。
+    pub fn set_settings(&self, settings: ProjectSettings) -> Option<String> {
+        let (compiled, err) = CompiledSettings::compile(settings);
+        if compiled.source.session != self.settings().source.session {
+            self.session.reset();
+        }
+        *self.settings.write() = Arc::new(compiled);
+        err
+    }
+
+    pub fn settings(&self) -> Arc<CompiledSettings> {
+        self.settings.read().clone()
+    }
+
     pub fn set_sink(&self, sink: Option<FlowSink>) {
+        // 別の案件に Cookie やトークンを持ち越さない
+        self.session.reset();
         *self.sink.write() = sink;
     }
 
@@ -109,28 +136,30 @@ impl ProxyContext {
 
     /// 記録する。記録した ID を返す（案件を開いていなければ None）。
     fn submit(&self, mut flow: NewFlow) -> Option<i64> {
-        finish_timing(&mut flow);
-        if let Some(o) = self.observer.read().as_ref() {
-            o(&flow);
-        }
+        self.prepare_record(&mut flow);
         self.sink.read().as_ref().map(|s| s.submit(flow))
     }
 
     /// 記録して、続けて同じ案件へ書き込むための sink と記録した ID を返す（WebSocket のメッセージ用）。
     /// 案件を切り替えても、接続が続く間は元の案件に書く。
     fn submit_with_sink(&self, mut flow: NewFlow) -> Option<(FlowSink, i64)> {
-        finish_timing(&mut flow);
-        if let Some(o) = self.observer.read().as_ref() {
-            o(&flow);
-        }
+        self.prepare_record(&mut flow);
         let sink = self.sink.read().clone()?;
         let id = sink.submit(flow);
         Some((sink, id))
     }
+
+    /// 記録の直前の処理（所要時間の仕上げとコールバック）。
+    fn prepare_record(&self, flow: &mut NewFlow) {
+        set_receive_time(flow);
+        if let Some(observer) = self.observer.read().as_ref() {
+            observer(flow);
+        }
+    }
 }
 
 /// 所要時間の内訳の「受信」を、全体から他の段階を引いた残りにする。
-fn finish_timing(flow: &mut NewFlow) {
+fn set_receive_time(flow: &mut NewFlow) {
     if let Some(t) = &mut flow.timing {
         t.receive_us = (flow.duration_us - t.before_send_us() - t.send_us - t.wait_us).max(0);
     }

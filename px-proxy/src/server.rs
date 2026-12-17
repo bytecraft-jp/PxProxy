@@ -2,6 +2,7 @@
 //! 1 接続上のリクエストの中継は `exchange`、上流への接続は `upstream` が受け持つ。
 
 mod exchange;
+mod recording;
 mod sni;
 mod stream;
 mod target;
@@ -18,7 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::LazyConfigAcceptor;
 
-pub(crate) use exchange::{new_flow, now_us, parse_edited_request, timing};
+pub(crate) use recording::{new_flow, now_us, request_timing};
 pub(crate) use target::{Scheme, Target, parse_absolute, parse_authority};
 pub(crate) use upstream::connect;
 
@@ -98,9 +99,9 @@ async fn handle_client(stream: TcpStream, ctx: Arc<ProxyContext>) -> Result<()> 
     }
     if client.buf[0] == TLS_HANDSHAKE {
         // 透過プロキシ: CONNECT 無しでいきなり TLS。宛先は SNI / Host ヘッダから決める
-        if ctx.interceptor.rules().has_passthrough()
+        if ctx.settings().has_passthrough()
             && let Some(sni) = peek_sni(&mut client).await?
-            && ctx.interceptor.rules().passthrough(&[&sni])
+            && ctx.settings().is_passthrough(&[&sni])
         {
             // Host ヘッダは暗号化されていて読めないので、ポートは 443 とみなす
             return tunnel(client, Target { scheme: Scheme::Https, host: sni, port: 443 }, false, &ctx).await;
@@ -123,9 +124,9 @@ async fn handle_client(stream: TcpStream, ctx: Arc<ProxyContext>) -> Result<()> 
         return Ok(());
     }
     let is_tls = client.buf[0] == TLS_HANDSHAKE;
-    if is_tls && ctx.interceptor.rules().has_passthrough() {
+    if is_tls && ctx.settings().has_passthrough() {
         let sni = peek_sni(&mut client).await?;
-        if ctx.interceptor.rules().passthrough(&[&host, sni.as_deref().unwrap_or("")]) {
+        if ctx.settings().is_passthrough(&[&host, sni.as_deref().unwrap_or("")]) {
             return tunnel(client, Target { scheme: Scheme::Https, host: sni.unwrap_or(host), port }, true, &ctx).await;
         }
     }

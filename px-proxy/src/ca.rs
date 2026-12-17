@@ -34,7 +34,7 @@ pub struct CertAuthority {
     /// 全ホストのリーフで鍵を共有し、鍵生成コストを無くす。
     leaf_key: KeyPair,
     serial: AtomicU64,
-    cache: Mutex<HashMap<String, Arc<ServerConfig>>>,
+    server_configs: Mutex<HashMap<String, Arc<ServerConfig>>>,
 }
 
 impl CertAuthority {
@@ -47,7 +47,7 @@ impl CertAuthority {
             (fs::read_to_string(&cert_path)?, KeyPair::from_pem(&fs::read_to_string(&key_path)?)?)
         } else {
             let key = KeyPair::generate()?;
-            let cert = ca_params().self_signed(&key)?;
+            let cert = ca_cert_params().self_signed(&key)?;
             fs::create_dir_all(dir)?;
             fs::write(&key_path, key.serialize_pem())?;
             fs::write(&cert_path, cert.pem())?;
@@ -63,16 +63,22 @@ impl CertAuthority {
             ca_pem,
             leaf_key: KeyPair::generate()?,
             serial: AtomicU64::new(now.as_nanos() as u64),
-            cache: Mutex::new(HashMap::new()),
+            server_configs: Mutex::new(HashMap::new()),
         })
     }
 
+    /// CA とアプリの設定を置くフォルダ。
     pub fn default_dir() -> PathBuf {
         let base = std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("pxproxy")
+    }
+
+    /// 既定のフォルダにある CA 証明書のパス。
+    pub fn default_cert_path() -> PathBuf {
+        Self::default_dir().join(CA_CERT_FILE)
     }
 
     /// ブラウザ/OS にインストールする CA 証明書 (PEM)。
@@ -83,13 +89,13 @@ impl CertAuthority {
     /// ホスト用の TLS サーバ設定（キャッシュ付き）。
     pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
         let host = host.to_ascii_lowercase();
-        if let Some(cfg) = self.cache.lock().get(&host) {
+        if let Some(cfg) = self.server_configs.lock().get(&host) {
             return Ok(cfg.clone());
         }
-        let leaf = self.leaf_cert(&host)?;
+        let leaf = self.issue_leaf_cert(&host)?;
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.leaf_key.serialize_der()));
         let cfg = Arc::new(tls::server_config(vec![leaf, self.ca_der.clone()], key)?);
-        let mut cache = self.cache.lock();
+        let mut cache = self.server_configs.lock();
         if cache.len() >= LEAF_CACHE_MAX {
             cache.clear();
         }
@@ -97,7 +103,7 @@ impl CertAuthority {
         Ok(cfg)
     }
 
-    fn leaf_cert(&self, host: &str) -> Result<CertificateDer<'static>> {
+    fn issue_leaf_cert(&self, host: &str) -> Result<CertificateDer<'static>> {
         let mut params = CertificateParams::default();
         let san = match host.parse::<IpAddr>() {
             Ok(ip) => SanType::IpAddress(ip),
@@ -121,7 +127,7 @@ impl CertAuthority {
     }
 }
 
-fn ca_params() -> CertificateParams {
+fn ca_cert_params() -> CertificateParams {
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, CA_NAME);

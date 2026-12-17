@@ -1,6 +1,6 @@
 //! GraphQL のリクエストを読みやすく整形する（クエリのインデントと variables の分離）。
 
-use crate::view::pretty_json;
+use crate::pretty_print::pretty_json;
 
 /// GraphQL のリクエスト Body なら整形したテキストを返す。
 /// `{"query": "...", "variables": {...}}`（バッチの配列も可）と、`application/graphql` の生のクエリを扱う。

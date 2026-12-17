@@ -325,7 +325,7 @@ impl<S: AsyncRead + Unpin> Conn<S> {
             BodyKind::Empty => Ok(()),
             BodyKind::Length(mut remaining) => {
                 while remaining > 0 {
-                    self.more(r, "body").await?;
+                    self.fill_and_flush(r, "body").await?;
                     let n = (self.buf.len() as u64).min(remaining) as usize;
                     let chunk = self.buf.split_to(n);
                     r.body(&chunk);
@@ -361,7 +361,7 @@ impl<S: AsyncRead + Unpin> Conn<S> {
                 }
                 let mut remaining = size;
                 while remaining > 0 {
-                    self.more(r, "chunk").await?;
+                    self.fill_and_flush(r, "chunk").await?;
                     let n = (self.buf.len() as u64).min(remaining) as usize;
                     let chunk = self.buf.split_to(n);
                     r.body(&chunk);
@@ -374,7 +374,7 @@ impl<S: AsyncRead + Unpin> Conn<S> {
     }
 
     /// バッファが空なら、送り先へ書き出してから読み足す。読めなければ EOF のエラー。
-    async fn more<W: AsyncWrite + Unpin>(&mut self, r: &mut Relay<'_, W>, what: &str) -> std::result::Result<(), RelayError> {
+    async fn fill_and_flush<W: AsyncWrite + Unpin>(&mut self, r: &mut Relay<'_, W>, what: &str) -> std::result::Result<(), RelayError> {
         if self.buf.is_empty() {
             r.flush().await.map_err(RelayError::Write)?;
             if self.fill().await.map_err(|e| RelayError::Read(e.into()))? == 0 {
@@ -408,6 +408,15 @@ impl<S: AsyncRead + Unpin> Conn<S> {
             }
         }
         Ok(self.buf.split_to(n).to_vec())
+    }
+}
+
+/// 編集欄から渡された HTTP リクエストのヘッダを再解析する。
+pub(crate) async fn parse_edited_request(head: &[u8]) -> Result<RequestHead> {
+    match Conn::new(head).read_request_head().await {
+        Ok(Some(p)) => Ok(p),
+        Ok(None) => Err(ProxyError::Parse("編集後のリクエストが空です".into())),
+        Err(e) => Err(ProxyError::Parse(format!("編集後のリクエストを解析できません: {e}"))),
     }
 }
 
@@ -486,6 +495,18 @@ pub fn rebuild_message(head: &[u8], body: &[u8], body_changed: bool, fix_content
     Rebuilt { head: out, body_wire }
 }
 
+/// 編集中のテキストを最初の空行で head / body に分ける（CRLF / LF どちらでも）。head は空行を含む。
+pub fn split_head_body(text: &str) -> (&str, &str) {
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        end += line.len();
+        if line == "\n" || line == "\r\n" {
+            return text.split_at(end);
+        }
+    }
+    (text, "")
+}
+
 /// 編集後のヘッドが HTTP として解析できるか（Forward 前の検証用）。
 pub fn validate_head(head: &[u8], is_request: bool) -> std::result::Result<(), String> {
     let normalized = rebuild_message(head, b"", false, false).head;
@@ -508,6 +529,13 @@ pub fn validate_head(head: &[u8], is_request: bool) -> std::result::Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_handles_crlf_and_lf() {
+        assert_eq!(split_head_body("A\r\n\r\nb\r\n\r\nc"), ("A\r\n\r\n", "b\r\n\r\nc"));
+        assert_eq!(split_head_body("A\n\nb"), ("A\n\n", "b"));
+        assert_eq!(split_head_body("A\n"), ("A\n", ""));
+    }
 
     #[test]
     fn validate_detects_broken_status_line() {

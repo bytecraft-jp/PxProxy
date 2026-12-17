@@ -38,10 +38,15 @@ pub struct Project {
 }
 
 impl Project {
+    /// 案件フォルダか（マニフェストがあるか）。
+    pub fn is_project_dir(dir: &Path) -> bool {
+        dir.join(MANIFEST_FILE).exists()
+    }
+
     /// 既存なら開き、無ければ作成する。
     pub fn open_or_create(dir: impl AsRef<Path>, on_commit: Option<CommitHook>) -> Result<Self> {
         let dir = dir.as_ref();
-        if dir.join(MANIFEST_FILE).exists() {
+        if Self::is_project_dir(dir) {
             Self::open(dir, on_commit)
         } else {
             Self::create(dir, on_commit)
@@ -50,7 +55,7 @@ impl Project {
 
     pub fn create(dir: impl AsRef<Path>, on_commit: Option<CommitHook>) -> Result<Self> {
         let dir = dir.as_ref();
-        if dir.join(MANIFEST_FILE).exists() {
+        if Self::is_project_dir(dir) {
             return Err(StoreError::Invalid(format!("project already exists: {}", dir.display())));
         }
         fs::create_dir_all(dir.join(BODIES_DIR))?;
@@ -105,6 +110,11 @@ impl Project {
 
     pub fn sink(&self) -> FlowSink {
         self.writer.sink()
+    }
+
+    /// 前回の取得後にコミットされた変更を取り出す。案件ごとに 1 つの購読者で使う。
+    pub fn take_changes(&self) -> crate::Changes {
+        self.writer.take_changes()
     }
 
     pub fn reader(&self) -> Result<Reader> {
@@ -162,7 +172,7 @@ impl Project {
     /// zip を `dest_dir` に展開する（開かない）。別スレッドから呼べる。
     /// 失敗・中止時は自分で作ったフォルダを消す。
     pub fn extract_zip(zip_path: &Path, dest_dir: &Path, progress: Progress<'_>) -> Result<()> {
-        if dest_dir.join(MANIFEST_FILE).exists() {
+        if Self::is_project_dir(dest_dir) {
             return Err(StoreError::Invalid(format!("project already exists: {}", dest_dir.display())));
         }
         let mut archive = zip::ZipArchive::new(fs::File::open(zip_path)?)?;

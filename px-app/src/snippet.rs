@@ -50,7 +50,7 @@ impl Request<'_> {
         let mut parts = first.split(' ');
         let method = parts.next().filter(|m| !m.is_empty()).unwrap_or("GET").to_string();
         let target = parts.next().unwrap_or("/");
-        let authority = px_store::codec::authority(self.scheme, self.host, self.port);
+        let authority = px_store::url::authority(self.scheme, self.host, self.port);
         let url = if target.contains("://") {
             target.to_string()
         } else if target.starts_with('/') {

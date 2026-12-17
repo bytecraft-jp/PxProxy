@@ -33,7 +33,7 @@ const MAX_JWTS: usize = 20;
 
 impl Found {
     /// `text` に含まれる JWT を調べる。`place` は見つかった場所。
-    pub(super) fn jwts(&mut self, text: &str, place: &str) {
+    pub(super) fn check_jwts(&mut self, text: &str, place: &str) {
         for m in JWT_RE.find_iter(text).take(MAX_JWTS) {
             let token = m.as_str();
             if !self.seen_jwts.insert(token.to_string()) {

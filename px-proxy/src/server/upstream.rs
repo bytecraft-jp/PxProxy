@@ -13,7 +13,7 @@ use tokio_rustls::TlsConnector;
 use super::stream::{Io, Prefixed};
 use super::target::{Scheme, Target, authority};
 use crate::http1::{Conn, ResponseHead};
-use crate::limit::{Limited, Limiter};
+use crate::connection_limiter::{ConnectionLimiter, LimitedStream};
 use crate::{ProxyContext, ProxyError, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -88,7 +88,7 @@ impl Upstream {
 /// TCP で接続する。接続先は hosts の設定で差し替える（SNI・証明書の検証は元のホスト名で行う）。
 /// 名前解決と接続にかかった時間を `timing` に足す。
 async fn dial(ctx: &ProxyContext, host: &str, port: u16, timing: &mut ConnectTiming) -> Result<TcpStream> {
-    let pinned = ctx.interceptor.rules().resolve(host);
+    let pinned = ctx.settings().resolve_host_override(host);
     let via = pinned.map(|ip| format!(" (hosts: {ip})")).unwrap_or_default();
     let started = Instant::now();
     let mut resolved = None;
@@ -142,20 +142,20 @@ async fn open_timed(
 ) -> Result<(Box<dyn Io>, Option<Forward>)> {
     // 待っている間に設定が変わることがあるので、毎回読み直す
     let queued = Instant::now();
-    let permit = Limiter::acquire(&ctx.limiter, || ctx.interceptor.rules().settings.limits).await;
+    let permit = ConnectionLimiter::acquire(&ctx.limiter, || ctx.settings().source.limits).await;
     timing.queued = queued.elapsed();
-    let rules = ctx.interceptor.rules();
-    let Some(proxy) = rules.upstream_for(&t.host) else {
+    let settings = ctx.settings();
+    let Some(proxy) = settings.upstream_for(&t.host) else {
         let tcp = dial(ctx, &t.host, t.port, timing).await?;
         // 接続を閉じるまで同時接続数の枠を持つ
-        return Ok((Box::new(Limited { inner: tcp, _permit: permit }), None));
+        return Ok((Box::new(LimitedStream { inner: tcp, _permit: permit }), None));
     };
     let tcp = dial(ctx, &proxy.host, proxy.port, timing)
         .await
         .map_err(|e| ProxyError::Upstream(format!("上流プロキシ {}:{} に接続できません: {e}", proxy.host, proxy.port)))?;
-    let io = Limited { inner: tcp, _permit: permit };
+    let io = LimitedStream { inner: tcp, _permit: permit };
     // hosts で上書きしていれば、その IP を上流プロキシに伝える
-    let host = rules.resolve(&t.host).map_or_else(|| t.host.clone(), |ip| ip.to_string());
+    let host = settings.resolve_host_override(&t.host).map_or_else(|| t.host.clone(), |ip| ip.to_string());
     let dest = authority(&host, t.port);
     if t.scheme == Scheme::Http && !tunnel {
         // absolute-form では既定のポートを省く

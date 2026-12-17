@@ -6,5 +6,13 @@ members = ["px-store", "px-proxy", "px-app", "px-cli"]
 lto = "thin"
 codegen-units = 1
 
+# 最適化を維持しつつ、差分コンパイルで再ビルドを短縮する
+[profile.performance]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+incremental = true
+
 [profile.dev.package."*"]
 opt-level = 2

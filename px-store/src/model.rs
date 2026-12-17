@@ -14,6 +14,8 @@ pub enum FlowSource {
     Mock = 4,
     /// HAR から取り込んだ通信
     Import = 5,
+    /// 権限チェックで、利用者を変えて送り直した通信
+    AccessCheck = 6,
 }
 
 impl FlowSource {
@@ -24,6 +26,7 @@ impl FlowSource {
             3 => Self::Tunnel,
             4 => Self::Mock,
             5 => Self::Import,
+            6 => Self::AccessCheck,
             _ => Self::Proxy,
         }
     }
@@ -96,7 +99,7 @@ pub const EDITED_RESPONSE: u8 = 2;
 /// 利用者が行に付ける色。値は DB に保存するので変更しないこと。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub enum Highlight {
+pub enum RowColor {
     Red = 1,
     Orange = 2,
     Yellow = 3,
@@ -107,8 +110,8 @@ pub enum Highlight {
     Gray = 8,
 }
 
-impl Highlight {
-    pub const ALL: [Highlight; 8] =
+impl RowColor {
+    pub const ALL: [RowColor; 8] =
         [Self::Red, Self::Orange, Self::Yellow, Self::Green, Self::Cyan, Self::Blue, Self::Purple, Self::Gray];
 
     pub fn from_i64(v: i64) -> Option<Self> {
@@ -161,7 +164,7 @@ pub struct FlowSummary {
     /// パッシブチェックの検出のうち最も重いもの
     pub max_severity: Option<Severity>,
     /// 利用者が付けた色
-    pub color: Option<Highlight>,
+    pub color: Option<RowColor>,
 }
 
 #[derive(Debug, Clone)]

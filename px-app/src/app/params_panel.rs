@@ -3,7 +3,7 @@
 
 use egui::RichText;
 
-use super::detail::{EditTarget, Selection};
+use super::codec_window::{EditTarget, Selection};
 use crate::params::{self, Encoding, Field, Kind, Params};
 
 /// 表の状態（Repeater と Intercept で共通）。

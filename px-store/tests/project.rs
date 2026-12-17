@@ -298,7 +298,7 @@ fn advanced_filters_and_content_search() {
 
 #[test]
 fn colors_and_delete() {
-    use px_store::{ALL_COLORS, Highlight, NO_COLOR};
+    use px_store::{ALL_COLORS, RowColor, NO_COLOR};
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("d.pxproj");
@@ -321,9 +321,9 @@ fn colors_and_delete() {
         len: 2,
         data: b"hi".to_vec(),
     });
-    sink.set_color(vec![1, 2], Some(Highlight::Red));
-    sink.set_color(vec![2], Some(Highlight::Blue));
-    sink.set_color(vec![4], Some(Highlight::Green));
+    sink.set_color(vec![1, 2], Some(RowColor::Red));
+    sink.set_color(vec![2], Some(RowColor::Blue));
+    sink.set_color(vec![4], Some(RowColor::Green));
     sink.set_color(vec![4], None);
     let reader = project.reader().unwrap();
     wait_for(&reader, 4);
@@ -348,11 +348,11 @@ fn colors_and_delete() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert_eq!(reader.summary(1).unwrap().unwrap().color, Some(Highlight::Red));
-    assert_eq!(reader.summary(2).unwrap().unwrap().color, Some(Highlight::Blue));
+    assert_eq!(reader.summary(1).unwrap().unwrap().color, Some(RowColor::Red));
+    assert_eq!(reader.summary(2).unwrap().unwrap().color, Some(RowColor::Blue));
     assert_eq!(reader.summary(4).unwrap().unwrap().color, None);
     let colored = |colors| reader.ids_after(0, &Filter { colors, ..Default::default() }).unwrap();
-    assert_eq!(colored(Highlight::Red.bit() | Highlight::Blue.bit()), [1, 2]);
+    assert_eq!(colored(RowColor::Red.bit() | RowColor::Blue.bit()), [1, 2]);
     assert_eq!(colored(NO_COLOR), [3, 4]);
     assert!(colored(0).is_empty());
     assert_eq!(colored(ALL_COLORS).len(), 4);
@@ -467,13 +467,23 @@ fn har_round_trip_keeps_messages_timing_and_notes() {
     assert_eq!(v["log"]["entries"][1]["response"]["content"]["encoding"], "base64");
 
     // 別の案件に取り込む
-    let other = Project::create(tmp.path().join("i.pxproj"), None).unwrap();
+    let mut imported = v.clone();
+    imported["log"]["entries"][0]["request"]["httpVersion"] = serde_json::json!("h2");
+    imported["log"]["entries"][0]["response"]["httpVersion"] = serde_json::json!("http/2.0");
+    std::fs::write(&har, imported.to_string()).unwrap();
+    let other_dir = tmp.path().join("i.pxproj");
+    let other = Project::create(&other_dir, None).unwrap();
     assert_eq!(Project::import_har(&har, &other.sink(), &mut |_, _| true).unwrap(), 2);
     let reader = other.reader().unwrap();
     wait_for(&reader, 2);
     let ids = reader.ids_after(0, &Filter::default()).unwrap();
     let a = reader.detail(ids[0]).unwrap().unwrap();
     assert_eq!(a.summary.source, FlowSource::Import);
+    assert_eq!(reader.har_http2(ids[0]).unwrap(), [true,true]);
+    assert_eq!(reader.har_http2(ids[1]).unwrap(), [false,false]);
+    Project::export_har(&other_dir, &ids, &har, &mut |_, _| true).unwrap();
+    let roundtrip: serde_json::Value = serde_json::from_slice(&std::fs::read(&har).unwrap()).unwrap();
+    assert_eq!(roundtrip["log"]["entries"][0]["response"]["httpVersion"], "HTTP/2");
     assert_eq!((a.summary.method.as_str(), a.summary.target.as_str(), a.summary.status), ("POST", "/v1/x?q=1", Some(201)));
     assert_eq!(a.summary.started_at_us, 1_792_544_523_456_000);
     assert_eq!(a.summary.note.as_deref(), Some("メモ"));
@@ -497,4 +507,87 @@ fn repeater_file_is_exported() {
     let dest = tmp.path().join("s.pxproj");
     Project::extract_zip(&zip, &dest, &mut |_, _| true).unwrap();
     assert_eq!(std::fs::read_to_string(dest.join("repeater.json")).unwrap(), "{\"tabs\":[]}");
+}
+
+#[test]
+fn sparse_scans_and_incremental_findings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = Project::create(tmp.path().join("delta.pxproj"), None).unwrap();
+    let reader = project.reader().unwrap();
+    let sink = project.sink();
+    for target in ["/a", "/b", "/new"] {
+        let mut f = flow("demo.test", vec![]);
+        f.target = target.into();
+        f.res_head = Some(b"HTTP/1.1 200 OK\r\nSet-Cookie: A=1\r\nSet-Cookie: B=2\r\n\r\n".to_vec());
+        sink.submit(f);
+    }
+    wait_for(&reader, 3);
+    let mut filter = Filter { text: "/a".into(), ..Default::default() };
+    let first = reader.scan_after(0, &filter, None).unwrap();
+    assert_eq!(first.ids, [1]);
+    assert_eq!(first.upto, 3);
+    filter.text = "missing".into();
+    filter.content.text = "example".into();
+    let empty = reader.scan_after(0, &filter, None).unwrap();
+    assert!(empty.ids.is_empty() && empty.complete);
+    assert_eq!(empty.upto, 3);
+    sink.submit(flow("missing.test", b"example".to_vec()));
+    wait_for(&reader, 4);
+    assert_eq!(reader.scan_after(empty.upto, &filter, None).unwrap().ids, [4]);
+
+    let upto = reader.passive_upto().unwrap();
+    let left = reader.finding_groups_between(false, 0, 1).unwrap();
+    let right = reader.finding_groups_between(false, 1, upto).unwrap();
+    assert!(!left.is_empty());
+    for group in reader.finding_groups(false).unwrap() {
+        let count: i64 =
+            left.iter().chain(&right).filter(|g| g.check == group.check && g.host == group.host).map(|g| g.flows).sum();
+        assert_eq!(group.flows, count);
+    }
+    reader.set_scope(|_, path| path == "/b").unwrap();
+    let scoped = reader.finding_groups_between(true, 0, upto).unwrap();
+    assert!(!scoped.is_empty());
+    for group in scoped {
+        assert_eq!(group.flows, 1);
+        let hits = reader.findings_between(&group.check, &group.host, true, 0, upto).unwrap();
+        assert!(!hits.is_empty() && hits.iter().all(|h| h.flow_id == 2));
+    }
+}
+
+#[test]
+#[ignore = "manual performance measurement"]
+fn history_benchmark() {
+    use std::time::Instant;
+    let tmp = tempfile::tempdir().unwrap();
+    let project = Project::create(tmp.path().join("bench.pxproj"), None).unwrap();
+    let sink = project.sink();
+    let start = Instant::now();
+    for i in 0..100_100 {
+        let mut f = flow("demo.test", vec![]);
+        f.target = format!("/items/{i}");
+        f.res_head = Some(b"HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n".to_vec());
+        sink.submit(f);
+    }
+    drop(sink);
+    project.close();
+    eprintln!("write + scan: {:?}", start.elapsed());
+    let project = Project::open(tmp.path().join("bench.pxproj"), None).unwrap();
+    let reader = project.reader().unwrap();
+    assert_eq!(reader.count().unwrap(), 100_100);
+    let filter = Filter { text: "absent".into(), ..Default::default() };
+    for after in [0, 100_000] {
+        let mut samples = Vec::new();
+        for _ in 0..11 {
+            let now = Instant::now();
+            let scan = reader.scan_after(after, &filter, None).unwrap();
+            samples.push(now.elapsed());
+            assert!(scan.ids.is_empty());
+            assert_eq!(scan.upto, 100_100);
+        }
+        samples.sort();
+        let now = Instant::now();
+        let groups = reader.finding_groups_between(false, after, 100_100).unwrap();
+        assert!(!groups.is_empty());
+        eprintln!("after={after} search median={:?} grouping={:?}", samples[5], now.elapsed());
+    }
 }

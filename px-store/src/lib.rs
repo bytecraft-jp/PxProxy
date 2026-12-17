@@ -12,26 +12,29 @@
 //! ```
 //! パスはすべて相対で扱うので、ディレクトリごとコピー/zip すれば移動できる。
 
-mod body;
+mod body_store;
 mod classify;
 pub mod codec;
-mod decode;
+mod content_encoding;
 mod error;
 mod har;
+mod headers;
 mod model;
 pub mod passive;
 mod project;
 mod reader;
 mod schema;
+mod text;
+pub mod url;
 mod writer;
 
-pub use body::INLINE_THRESHOLD;
-pub use classify::FlowKind;
+pub use body_store::INLINE_THRESHOLD;
 pub use error::{Result, StoreError};
-pub use classify::{classify, content_type};
-pub use decode::decode_content;
+pub use classify::{FlowKind, classify};
+pub use content_encoding::decode_content;
+pub use headers::{content_type, header_value};
 pub use model::{
-    EDITED_REQUEST, EDITED_RESPONSE, Finding, FindingGroup, FlowDetail, FlowSource, FlowSummary, Highlight, NewFlow,
+    EDITED_REQUEST, EDITED_RESPONSE, Finding, FindingGroup, FlowDetail, FlowSource, FlowSummary, RowColor, NewFlow,
     TRUNCATED_REQUEST, TRUNCATED_RESPONSE, Timing, WsMessage,
 };
 pub use passive::Severity;
@@ -40,4 +43,5 @@ pub use reader::{
     ALL_COLORS, ALL_KINDS, ALL_METHODS, ALL_STATUS, ContentQuery, EndpointRow, Filter, MethodClass, NO_COLOR, PageRow, Reader,
     Scan, SearchIn, SiteFilter, SiteRow, StatusClass,
 };
-pub use writer::{CommitHook, FlowSink};
+pub use text::truncate_str;
+pub use writer::{Changes, CommitHook, FlowSink};

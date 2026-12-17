@@ -3,13 +3,14 @@
 use egui::Modifiers;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use px_store::{Filter, FlowSource, Highlight, NewFlow, Project, SiteFilter, WsMessage};
+use px_proxy::access_check::Verdict;
+use px_store::{Filter, FlowSource, RowColor, NewFlow, Project, SiteFilter, WsMessage};
 
 use super::intercept_tab::Editor;
-use super::sitemap_tab::SiteView;
+use super::site_map_tab::SiteView;
 use super::{PxApp, Tab};
 
-fn flow(host: &str, target: &str, status: u16, res_head: &str, res_body: &[u8]) -> NewFlow {
+pub(super) fn flow(host: &str, target: &str, status: u16, res_head: &str, res_body: &[u8]) -> NewFlow {
     NewFlow {
         source: FlowSource::Proxy,
         started_at_us: 1_791_455_696_789_000,
@@ -34,7 +35,7 @@ fn flow(host: &str, target: &str, status: u16, res_head: &str, res_body: &[u8]) 
 }
 
 /// HTML・JSON・WebSocket・TLS パススルー・切り詰めた Body の 5 件を記録した案件を作る。
-fn recorded_project(dir: &std::path::Path) {
+pub(super) fn recorded_project(dir: &std::path::Path) {
     let project = Project::create(dir, None).unwrap();
     let sink = project.sink();
     let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: Apache/2.4.1\r\n\r\n";
@@ -100,22 +101,26 @@ fn every_tab_renders_recorded_traffic() {
     let dir = tmp.path().join("smoke.pxproj");
     recorded_project(&dir);
 
-    let opts = crate::cli::LaunchOptions { project: Some(dir), ..Default::default() };
+    let opts = crate::launch_options::LaunchOptions { project: Some(dir), ..Default::default() };
     let mut h = Harness::builder()
         .with_size([1400.0, 900.0])
         .build_eframe(|cc| PxApp::new(cc.egui_ctx.clone(), opts).expect("アプリを起動できる"));
     h.run_steps(3);
-    assert_eq!(h.state().history.ids.len(), 5, "History に記録が並ぶ");
+    wait_until(&mut h, |a| !a.history.scanning);
+    assert_eq!(h.state().history.ids.len(), 5, "ログに記録が並ぶ");
+    for label in ["ログ", "インターセプト", "再送信", "連続送信", "データ比較"] {
+        assert!(has_label(&h, label), "{label}");
+    }
     assert!(has_label(&h, "10-08"), "時刻の列");
     assert!(has_label(&h, "TLS パススルー") && has_label(&h, "一部のみ記録"), "備考");
 
     // 各行の詳細
     for id in 1..=5 {
-        h.state_mut().select(id);
+        h.state_mut().select_flow(id);
         h.run_steps(2);
     }
     assert!(has_label(&h, "Response の Body は先頭"), "切り詰めの注記");
-    h.state_mut().select(1);
+    h.state_mut().select_flow(1);
     h.run_steps(2);
     assert!(has_label(&h, "検出"), "パッシブチェックの検出");
     // Request / Response の間のつまみをドラッグすると幅が変わる
@@ -125,10 +130,10 @@ fn every_tab_renders_recorded_traffic() {
     drag(&mut h, at, at + egui::vec2(150.0, 0.0));
     let moved = res(&h).left() - before.left();
     assert!((140.0..=160.0).contains(&moved), "Response が {moved} だけ右へ動く");
-    h.state_mut().select(3);
+    h.state_mut().select_flow(3);
     h.run_steps(2);
     assert!(has_label(&h, "WebSocket (2)"), "WebSocket のメッセージ");
-    assert!(has_label(&h, "メッセージ 2 件"));
+    assert!(has_label(&h, "メッセージ 2 / 2 件"));
 
     // サイトマップ: ノードを選ぶとその配下だけになる
     h.get_by_label("サイトマップ").click();
@@ -138,19 +143,23 @@ fn every_tab_renders_recorded_traffic() {
     h.state_mut().site_map.selected =
         Some(SiteFilter { scheme: "https".into(), host: "example.com".into(), port: 443, path: "/a".into() });
     h.run_steps(3);
+    wait_until(&mut h, |a| !a.history.scanning);
     assert_eq!(h.state().history.ids, [1, 2]);
     // 「画面」に切り替えると HTML の画面のツリーになり、パスのノードの絞り込みは外れる
     h.get_by_label("画面").click();
     h.run_steps(3);
     assert_eq!(h.state().site_map.view, SiteView::Screen);
     assert!(has_label(&h, "GET /a/b"), "HTML の画面");
+    wait_until(&mut h, |a| !a.history.scanning);
     assert_eq!(h.state().history.ids.len(), 5);
     h.get_by_label("パス").click();
     h.run_steps(3);
+    wait_until(&mut h, |a| !a.history.scanning);
     assert_eq!(h.state().history.ids, [1, 2]);
     // History に戻るとノードの絞り込みは外れる
     h.state_mut().tab = Tab::History;
     h.run_steps(2);
+    wait_until(&mut h, |a| !a.history.scanning);
     assert_eq!(h.state().history.ids.len(), 5);
 
     // Comparer
@@ -162,7 +171,7 @@ fn every_tab_renders_recorded_traffic() {
     // 長い URL を折り返すと Comparer のパネルが左へ広がり、差分の表が画面からはみ出していた
     for (id, text) in [(901, "a\nb\n"), (902, "a\nc\n")] {
         let label = format!("#{id} GET www.example.com/search/api/v1/suggestions?query=https%3A%2F%2Fexample.org%2Fabc&types=File;Site;People;Bookmark&scenario=AddressBar&session=00000000-0000-0000-0000-000000000000&request=11111111-1111-1111-1111-111111111111 → 200");
-        let side = || crate::view::Rendered::plain(text.into());
+        let side = || crate::message_view::RenderedMessage::plain(text.into());
         h.state_mut().comparer.push(super::comparer_tab::CompareItem::new(id, label, [side(), side()]));
     }
     h.run_steps(3);
@@ -189,8 +198,8 @@ fn every_tab_renders_recorded_traffic() {
     assert!(has_label(&h, "パラメータ表") && has_label(&h, "Cookie"));
     assert!(h.query_all_by_value("x").next().is_some(), "Query の名前");
     // curl としてコピー
-    h.state_mut().copy_request(2, super::export::CopyAs::Code(crate::snippet::Format::Curl));
-    assert!(h.state().status.contains("curl"), "{}", h.state().status);
+    h.state_mut().copy_request(2, super::copy_save::CopyAs::Code(crate::snippet::Format::Curl));
+    assert!(h.state().status_message.contains("curl"), "{}", h.state().status_message);
     // タブは案件フォルダに保存し、開き直すと戻る
     h.state_mut().save_repeater(true);
     let saved = std::fs::read_to_string(h.state().project.as_ref().unwrap().repeater_path()).unwrap();
@@ -204,7 +213,7 @@ fn every_tab_renders_recorded_traffic() {
 
     // Intercept: 止めたリクエストの横にも表が出る
     let head = b"GET /s?q=1 HTTP/1.1\r\nHost: example.com\r\nCookie: sid=abc\r\n\r\n".to_vec();
-    let held = std::sync::Arc::new(px_proxy::Held {
+    let held = std::sync::Arc::new(px_proxy::HeldMessage {
         id: 1,
         direction: px_proxy::Direction::Request,
         scheme: "https",
@@ -217,7 +226,7 @@ fn every_tab_renders_recorded_traffic() {
         body: Vec::new(),
     });
     let app = h.state_mut();
-    app.intercept.version = app.ctx.interceptor().version();
+    app.intercept.version = app.proxy_ctx.interceptor().queue_version();
     app.intercept.checked = std::time::Instant::now();
     app.intercept.editors.insert(1, Editor::new(&held));
     app.intercept.held = vec![held];
@@ -229,6 +238,7 @@ fn every_tab_renders_recorded_traffic() {
 
     // 検出
     h.state_mut().tab = Tab::Findings;
+    wait_until(&mut h, |a| a.findings.loaded());
     h.run_steps(3);
     assert!(has_label(&h, "ソフトウェアのバージョンを開示"));
 
@@ -236,13 +246,36 @@ fn every_tab_renders_recorded_traffic() {
     h.state_mut().tab = Tab::Endpoints;
     h.run_steps(3);
     assert!(has_label(&h, "4 エンドポイント"));
+    assert!(has_label(&h, "網羅状況"));
     assert!(has_label(&h, "/a/c") && has_label(&h, "/big.bin"));
+
+    h.state_mut().select_flow(2);
+    h.state_mut().tab = Tab::Analysis;
+    h.run_steps(3);
+    assert!(has_label(&h, "横断検索"));
+    h.get_by_label("通信の構造").click();
+    h.run_steps(3);
+    h.get_by_label("JSON ツリー").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "alice"));
 
     // 設定
     h.state_mut().tab = Tab::Settings;
     h.run_steps(2);
     assert!(has_label(&h, "上流プロキシを使う"));
     assert!(has_label(&h, "記録する Body の上限"));
+    h.state_mut().use_for_session(2, super::session_settings::SessionUse::Login);
+    let mut settings = h.state().settings.clone();
+    assert_eq!((settings.session.login.len(), settings.session.hosts.as_str()), (1, "example.com"));
+    settings.session.enabled = true;
+    settings.session.tokens.push(Default::default());
+    settings.session.headers.push(Default::default());
+    h.state_mut().apply_settings(settings.clone());
+    h.run_steps(2);
+    assert!(has_label(&h, "ログイン 1") && has_label(&h, "セッション維持を使う"));
+    h.state_mut().load_settings();
+    assert_eq!(h.state().settings, settings, "settings.toml から戻る");
+    h.state_mut().apply_settings(Default::default());
 
     // ダミーサーバ: 追加すると / の応答が付いた状態で作られ、settings.toml に保存される
     h.state_mut().tab = Tab::Mock;
@@ -264,34 +297,39 @@ fn every_tab_renders_recorded_traffic() {
     h.state_mut().history.filter_form.expanded = true;
     h.state_mut().history.filter.content.text = "ALICE".into();
     h.run_steps(3);
+    wait_until(&mut h, |a| !a.history.scanning);
     assert_eq!(h.state().history.ids, [2], "大文字小文字を無視して Body を探す");
     assert!(has_label(&h, "所要時間") && has_label(&h, "詳細条件 (1)"));
     h.state_mut().history.filter.content.regex = true;
     h.state_mut().history.filter.content.text = "(".into();
     h.run_steps(2);
+    wait_until(&mut h, |a| !a.history.scanning);
     assert_eq!(h.state().history.ids, [2], "正規表現が誤っていれば前の条件のまま");
     assert!(has_label(&h, "本文検索の正規表現"));
     h.state_mut().history.filter = Filter::default();
     h.run_steps(2);
+    wait_until(&mut h, |a| !a.history.scanning);
     assert_eq!(h.state().history.ids.len(), 5);
 
     // 複数選択して色を付け、色で絞り込む
     h.state_mut().click_row(1, Modifiers::NONE);
     h.state_mut().click_row(2, Modifiers { shift: true, ..Modifiers::NONE });
     assert_eq!(h.state().history.picked.iter().copied().collect::<Vec<_>>(), [1, 2]);
-    h.state_mut().set_color(vec![1, 2], Some(Highlight::Red));
-    h.state_mut().history.filter.colors = Highlight::Red.bit();
+    h.state_mut().set_color(vec![1, 2], Some(RowColor::Red));
+    h.state_mut().history.filter.colors = RowColor::Red.bit();
     wait_until(&mut h, |a| a.history.ids == [1, 2]);
 
     // 削除は確認してから。消えた行はサイトマップからも消える
     h.state_mut().history.filter = Filter::default();
     h.run_steps(2);
+    wait_until(&mut h, |a| !a.history.scanning);
     h.state_mut().request_delete(vec![1], "この通信".into());
     h.run_steps(2);
     assert!(has_label(&h, "元に戻せません"));
     h.get_by_label("削除する").click();
     h.run_steps(2);
     assert!(h.state().history.confirm_delete.is_none());
+    wait_until(&mut h, |a| !a.history.scanning);
     assert_eq!(h.state().history.ids, [2, 3, 4, 5]);
     wait_until(&mut h, |a| a.history.total == 4 && a.history.pending_deletes.is_empty());
     h.state_mut().tab = Tab::SiteMap;
@@ -299,14 +337,14 @@ fn every_tab_renders_recorded_traffic() {
     assert!(has_label(&h, "https://example.com  (1)"), "サイトマップを読み直す");
 
     // 表示メニュー（テーマ・文字の大きさ）は ui.toml に保存する
-    h.state_mut().prefs.mono_font = 16.0;
-    h.state().prefs.apply(&h.ctx);
+    h.state_mut().ui_prefs.mono_font = 16.0;
+    h.state().ui_prefs.apply(&h.ctx);
     h.get_by_label("表示").click();
     h.run_steps(2);
     assert!(has_label(&h, "システムに合わせる"));
     h.get_by_label("ライト").click();
     h.run_steps(2);
-    assert_eq!(h.state().prefs.theme, super::prefs::ThemeChoice::Light);
+    assert_eq!(h.state().ui_prefs.theme, super::prefs::ThemeChoice::Light);
     let saved = std::fs::read_to_string(tmp.path().join("appdata").join("pxproxy").join("ui.toml")).unwrap();
     assert!(saved.contains("theme = \"light\"") && saved.contains("mono_font = 16.0"), "{saved}");
 
@@ -314,19 +352,19 @@ fn every_tab_renders_recorded_traffic() {
     let other = tmp.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("memo.txt"), "x").unwrap();
-    h.state_mut().open_dir(other.clone());
+    h.state_mut().open_project_dir(other.clone());
     assert!(h.state().project.as_ref().is_some_and(|p| p.dir().ends_with("smoke.pxproj")), "元の案件のまま");
-    assert!(!other.join("project.toml").exists());
+    assert!(!px_store::Project::is_project_dir(&other));
 
     // 空のフォルダを開くと、新しい案件として初期化して開く
     let empty = tmp.path().join("empty");
     std::fs::create_dir_all(&empty).unwrap();
-    h.state_mut().open_dir(empty.clone());
+    h.state_mut().open_project_dir(empty.clone());
     h.run_steps(2);
-    assert!(empty.join("project.toml").exists());
+    assert!(px_store::Project::is_project_dir(&empty));
     assert_eq!(h.state().project.as_ref().map(|p| p.manifest().name.as_str()), Some("empty"));
     assert!(h.state().history.ids.is_empty());
-    assert!(h.state().status.contains("初期化しました"), "{}", h.state().status);
+    assert!(h.state().status_message.contains("初期化しました"), "{}", h.state().status_message);
 
     // Intruder: 2 つの位置を Pitchfork で送り、結果・詳細・案件への保存を確認する。
     let path = h.state().project.as_ref().unwrap().intruder_path();
@@ -342,8 +380,8 @@ fn every_tab_renders_recorded_traffic() {
             body: "{{query.id}}:{{form.x}}".into(), ..Default::default()
         }], ..Default::default() }], ..Default::default()
     };
-    assert_eq!(h.state().ctx.interceptor().set_settings(settings), None);
-    h.get_by_label("Intruder").click();
+    assert_eq!(h.state().proxy_ctx.set_settings(settings), None);
+    h.get_by_label("連続送信").click();
     h.run_steps(3);
     assert_eq!(h.state().tab, Tab::Intruder);
     assert!(has_label(&h, "送信予定: 2 件"));
@@ -351,14 +389,16 @@ fn every_tab_renders_recorded_traffic() {
     h.run_steps(3);
     assert!(has_label(&h, "位置 1（2 件）") && has_label(&h, "位置 2（2 件）"));
     h.get_by_label("▶ 開始").click();
-    wait_until(&mut h, |a| a.intruder.show_results() && !a.intruder.running() && a.history.total == 2);
+    wait_until(&mut h, |a| a.intruder.show_results() && !a.intruder.running() && a.history.total == 4);
     h.run_steps(3);
-    assert!(has_label(&h, "完了  2 / 2 件"));
+    assert!(has_label(&h, "完了  2 / 2 件"), "基準の 2 件は件数に含めない");
+    assert!(has_label(&h, "基準（元のリクエスト）: 200") && has_label(&h, "反射"));
+    assert!(has_label(&h, "100% (+0)"), "ペイロードが埋め込まれただけなら基準と同じ");
     assert!(has_label(&h, "1: one | 2: a") && has_label(&h, "1: two | 2: b"));
     h.get_by_label("1: one | 2: a").click();
     h.run_steps(3);
     assert!(h.state().detail.is_some(), "結果を選ぶと Request / Response を表示する");
-    let id = h.state().selected.unwrap();
+    let id = h.state().selected_flow_id.unwrap();
     let d = h.state().reader.as_ref().unwrap().detail(id).unwrap().unwrap();
     assert_eq!(d.summary.source, FlowSource::Intruder);
     assert_eq!(d.res_body, b"one:a");
@@ -372,5 +412,31 @@ fn every_tab_renders_recorded_traffic() {
     assert!(has_label(&h, "1: one | 2: a"), "保存した結果が復元される");
     h.state_mut().send_to_intruder(id);
     h.run_steps(3);
-    assert!(has_label(&h, "置換位置: 2"), "History の Query / form の値を自動で囲む");
+    assert!(has_label(&h, "置換位置: 2"), "ログの Query / form の値を自動で囲む");
+
+    // 権限チェック: 診断対象を決めるまで始められず、更新系は許可するまで送らない
+    h.state_mut().add_to_access_check(&[id, id]);
+    h.state_mut().tab = Tab::AccessCheck;
+    h.run_steps(3);
+    assert!(has_label(&h, "通信 1 件 × 利用者 1 人") && has_label(&h, "診断対象に含めるホストを設定してください"));
+    let mut settings = h.state().proxy_ctx.settings().source.clone();
+    settings.scope.include.push(px_proxy::ScopeRule { host: "intruder.test".into(), ..Default::default() });
+    settings.access_check.interval_ms = 0;
+    h.state_mut().apply_settings(settings.clone());
+    h.run_steps(2);
+    h.get_by_label("▶ 開始").click();
+    wait_until(&mut h, |a| !a.access_check.running() && !a.access_check.verdicts().is_empty());
+    assert_eq!(h.state().access_check.verdicts(), [Verdict::Skipped]);
+    settings.access_check.allow_updates = true;
+    h.state_mut().apply_settings(settings);
+    h.run_steps(2);
+    h.get_by_label("▶ 開始").click();
+    wait_until(&mut h, |a| !a.access_check.running() && a.access_check.verdicts() == [Verdict::Same]);
+    h.run_steps(3);
+    assert!(has_label(&h, "200 → 200") && has_label(&h, "100%"));
+    wait_until(&mut h, |a| a.history.total == 6);
+    h.get_by_label("200 → 200").click();
+    h.run_steps(3);
+    let sent = h.state().selected_flow_id.unwrap();
+    assert_eq!(h.state().reader.as_ref().unwrap().detail(sent).unwrap().unwrap().summary.source, FlowSource::AccessCheck);
 }

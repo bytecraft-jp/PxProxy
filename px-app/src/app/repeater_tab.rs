@@ -2,25 +2,27 @@
 //! 送った内容と結果はタブごとに残り、◀ ▶ で戻れる。送った結果は History にも記録される。
 //! タブは案件フォルダの repeater.json に保存し、案件を開き直すと戻す（結果は History の記録から読み直す）。
 
-use std::time::{Duration, Instant};
+mod persistence;
+
+use std::time::Instant;
 
 use egui::text::LayoutJob;
 use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText};
-use serde::{Deserialize, Serialize};
-use px_proxy::{Origin, RepeatRequest};
+use px_proxy::http1::split_head_body;
+use px_proxy::{Origin, OutgoingRequest};
 use px_store::{FlowSource, NewFlow};
 use tokio::task::JoinHandle;
 
-use super::detail::{EditTarget, ViewMode, image_view, selection_menu, show_keeping_selection};
-use super::export::{self, CopyAs};
-use super::intercept_tab::split_head_body;
+use super::codec_window::{EditTarget, selection_menu, show_keeping_selection};
+use super::detail::{ViewMode, image_view};
+use super::copy_save::{self, CopyAs};
+use super::editor_text::to_editor_text;
 use super::params_panel::params_ui;
-use super::split;
+use super::split_pane;
 use super::style::{RED, status_color};
 use super::{PxApp, Tab};
-use crate::codec;
-use crate::highlight::{self, Theme};
-use crate::view::{self, Rendered};
+use crate::syntax_highlight::{self, Theme};
+use crate::message_view::{self, RenderedMessage};
 
 const SEND_KEY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::Enter);
 /// History / Intercept で選択中のリクエストを Repeater に送る
@@ -32,7 +34,7 @@ const MAX_HISTORY: usize = 50;
 
 /// 受け取ったレスポンスの表示状態。
 struct Response {
-    rendered: Rendered,
+    rendered: RenderedMessage,
     status: Option<u16>,
     duration_ms: i64,
     body_len: usize,
@@ -54,8 +56,8 @@ impl Response {
 
     fn from_parts(head: Option<&[u8]>, body: &[u8], status: Option<u16>, duration_us: i64, error: Option<String>, uri_key: &str) -> Self {
         let rendered = match head {
-            Some(h) => view::render_message(h, body, uri_key),
-            None => Rendered::plain(String::new()),
+            Some(h) => message_view::render_message(h, body, uri_key),
+            None => RenderedMessage::plain(String::new()),
         };
         Self { rendered, status, duration_ms: duration_us / 1000, body_len: body.len(), error, job: None }
     }
@@ -66,7 +68,7 @@ impl Response {
 }
 
 /// 送信 1 回分。送った時点のリクエストと、その結果。
-struct Sent {
+struct SentRequest {
     origin: String,
     text: String,
     binary_body: Option<Vec<u8>>,
@@ -90,7 +92,7 @@ pub(super) struct RepeaterTab {
     fix_content_length: bool,
     /// 送信中なら `history` の末尾がその送信
     pending: Option<JoinHandle<px_proxy::Result<Recorded>>>,
-    history: Vec<Sent>,
+    history: Vec<SentRequest>,
     /// 表示中の `history` の位置
     cursor: usize,
     /// 送る前の検証エラー
@@ -117,7 +119,7 @@ impl RepeaterTab {
 }
 
 /// Repeater タブ全体の状態。
-pub(super) struct Repeater {
+pub(super) struct RepeaterState {
     tabs: Vec<RepeaterTab>,
     selected: u64,
     next_id: u64,
@@ -129,131 +131,13 @@ pub(super) struct Repeater {
     save_checked: Option<Instant>,
 }
 
-impl Default for Repeater {
+impl Default for RepeaterState {
     fn default() -> Self {
         Self { tabs: Vec::new(), selected: 0, next_id: 1, view_pref: ViewMode::Pretty, saved: None, save_checked: None }
     }
 }
 
-/// 編集中の内容を保存しに行く間隔
-const SAVE_INTERVAL: Duration = Duration::from_secs(2);
-
-/// 案件フォルダの repeater.json。レスポンスは History に記録してあるので、その ID だけを持つ。
-#[derive(Serialize, Deserialize, Default)]
-struct SavedRepeater {
-    #[serde(default)]
-    selected: u64,
-    #[serde(default)]
-    tabs: Vec<SavedTab>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SavedTab {
-    id: u64,
-    title: String,
-    origin: String,
-    text: String,
-    /// UTF-8 でない Body（Base64）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    binary_body: Option<String>,
-    #[serde(default = "yes")]
-    fix_content_length: bool,
-    #[serde(default)]
-    cursor: usize,
-    #[serde(default)]
-    history: Vec<SavedSent>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SavedSent {
-    origin: String,
-    text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    binary_body: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    flow_id: Option<i64>,
-}
-
-fn yes() -> bool {
-    true
-}
-
-fn encode_body(b: &Option<Vec<u8>>) -> Option<String> {
-    b.as_ref().map(|b| codec::base64_encode(b, false))
-}
-
-fn decode_body(s: Option<String>) -> Option<Vec<u8>> {
-    s.map(|s| if s.is_empty() { Vec::new() } else { codec::base64_decode(&s).unwrap_or_default() })
-}
-
-impl Repeater {
-    fn to_saved(&self) -> SavedRepeater {
-        let tabs = self
-            .tabs
-            .iter()
-            .map(|t| SavedTab {
-                id: t.id,
-                title: t.title.clone(),
-                origin: t.origin.clone(),
-                text: t.text.clone(),
-                binary_body: encode_body(&t.binary_body),
-                fix_content_length: t.fix_content_length,
-                cursor: t.cursor,
-                history: t
-                    .history
-                    .iter()
-                    .map(|s| SavedSent {
-                        origin: s.origin.clone(),
-                        text: s.text.clone(),
-                        binary_body: encode_body(&s.binary_body),
-                        flow_id: s.flow_id,
-                    })
-                    .collect(),
-            })
-            .collect();
-        SavedRepeater { selected: self.selected, tabs }
-    }
-
-    fn to_json(&self) -> String {
-        serde_json::to_string_pretty(&self.to_saved()).unwrap_or_default()
-    }
-
-    /// 保存したタブで置き換える。レスポンスは表示するときに History から読む。
-    fn restore(&mut self, saved: SavedRepeater) {
-        self.tabs = saved
-            .tabs
-            .into_iter()
-            .map(|t| {
-                let history: Vec<Sent> = t
-                    .history
-                    .into_iter()
-                    .map(|s| Sent { origin: s.origin, text: s.text, binary_body: decode_body(s.binary_body), response: None, flow_id: s.flow_id })
-                    .collect();
-                RepeaterTab {
-                    id: t.id,
-                    title: t.title,
-                    origin: t.origin,
-                    text: t.text,
-                    binary_body: decode_body(t.binary_body),
-                    fix_content_length: t.fix_content_length,
-                    pending: None,
-                    cursor: t.cursor.min(history.len().saturating_sub(1)),
-                    history,
-                    error: None,
-                    sent: 0,
-                }
-            })
-            .collect();
-        self.next_id = self.tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1;
-        self.selected = if self.tabs.iter().any(|t| t.id == saved.selected) {
-            saved.selected
-        } else {
-            self.tabs.first().map_or(0, |t| t.id)
-        };
-    }
-}
-
-impl Repeater {
+impl RepeaterState {
     /// タブの Request の編集中テキスト（デコード窓からの書き戻し用）。
     pub(super) fn text_mut(&mut self, id: u64) -> Option<&mut String> {
         self.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.text)
@@ -288,7 +172,7 @@ impl PxApp {
     pub(super) fn open_in_repeater(&mut self, origin: Origin, text: String, binary_body: Option<Vec<u8>>, title: String) {
         self.repeater.add(origin.to_string(), text, binary_body, title);
         self.tab = Tab::Repeater;
-        self.status = "Repeater に送りました（Ctrl+Enter で送信）".into();
+        self.status_message = "再送信タブで開きました（Ctrl+Enter で送信）".into();
     }
 
     /// History の行を新しい Repeater タブで開く。
@@ -298,23 +182,18 @@ impl PxApp {
             Ok(Some(d)) => d,
             Ok(None) => return,
             Err(e) => {
-                self.status = format!("詳細の読み込みに失敗: {e}");
+                self.status_message = format!("詳細の読み込みに失敗: {e}");
                 return;
             }
         };
         let s = &d.summary;
         let origin = Origin { https: s.scheme == "https", host: s.host.clone(), port: s.port };
         let title = format!("{} {}", s.method, s.host);
-        // Intercept と同じく、ヘッダの CR はエディタ上で壊しやすいので LF で表示する
-        let head = String::from_utf8_lossy(&d.req_head).replace("\r\n", "\n");
-        let (text, binary) = match String::from_utf8(d.req_body) {
-            Ok(b) => (head + &b, None),
-            Err(e) => (head, Some(e.into_bytes())),
-        };
+        let (text, binary) = to_editor_text(&d.req_head, d.req_body);
         self.open_in_repeater(origin, text, binary, title);
     }
 
-    fn repeater_send(&mut self, tab_id: u64) {
+    fn send_repeater_request(&mut self, tab_id: u64) {
         let Some(tab) = self.repeater.tabs.iter_mut().find(|t| t.id == tab_id) else { return };
         if tab.pending.is_some() {
             return;
@@ -329,7 +208,7 @@ impl PxApp {
             return;
         }
         let body = tab.binary_body.clone().unwrap_or_else(|| body.as_bytes().to_vec());
-        let req = RepeatRequest { origin, head: head.as_bytes().to_vec(), body, fix_content_length: tab.fix_content_length };
+        let req = OutgoingRequest { origin, head: head.as_bytes().to_vec(), body, fix_content_length: tab.fix_content_length };
 
         if tab.history.len() >= MAX_HISTORY {
             let old = tab.history.remove(0);
@@ -337,7 +216,7 @@ impl PxApp {
                 self.egui_ctx.forget_image(uri);
             }
         }
-        tab.history.push(Sent {
+        tab.history.push(SentRequest {
             origin: tab.origin.clone(),
             text: tab.text.clone(),
             binary_body: tab.binary_body.clone(),
@@ -346,9 +225,9 @@ impl PxApp {
         });
         tab.cursor = tab.history.len() - 1;
         tab.error = None;
-        let (ctx, repaint) = (self.ctx.clone(), self.egui_ctx.clone());
-        tab.pending = Some(self.rt.spawn(async move {
-            let result = ctx.send_recorded(req, FlowSource::Repeater).await;
+        let (ctx, repaint) = (self.proxy_ctx.clone(), self.egui_ctx.clone());
+        tab.pending = Some(self.runtime.spawn(async move {
+            let result = ctx.send_with_session(req, FlowSource::Repeater, &[]).await;
             repaint.request_repaint();
             result
         }));
@@ -362,7 +241,7 @@ impl PxApp {
             }
             let handle = tab.pending.take().expect("checked above");
             tab.sent += 1;
-            match self.rt.block_on(handle) {
+            match self.runtime.block_on(handle) {
                 Ok(Ok((flow, flow_id))) => {
                     let uri_key = format!("repeater/{}/{}", tab.id, tab.sent);
                     if let Some(last) = tab.history.last_mut() {
@@ -400,42 +279,6 @@ impl PxApp {
         self.repeater.save_checked = None;
         self.repeater.selected = 0;
         self.repeater.next_id = 1;
-    }
-
-    /// 開いた案件の repeater.json からタブを戻す。
-    pub(super) fn load_repeater(&mut self) {
-        let Some(project) = &self.project else { return };
-        match std::fs::read_to_string(project.repeater_path()) {
-            Ok(text) => match serde_json::from_str::<SavedRepeater>(&text) {
-                Ok(saved) => self.repeater.restore(saved),
-                Err(e) => self.status = format!("repeater.json を読めませんでした（Repeater のタブは空で始めます）: {e}"),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => self.status = format!("repeater.json を読めませんでした: {e}"),
-        }
-        // 開いた直後の内容は書き直さない
-        self.repeater.saved = Some(self.repeater.to_json());
-    }
-
-    /// タブの内容が変わっていれば案件フォルダに保存する。`force` でなければ一定の間隔でだけ調べる。
-    pub(super) fn save_repeater(&mut self, force: bool) {
-        let Some(project) = &self.project else { return };
-        let r = &mut self.repeater;
-        if !force && r.save_checked.is_some_and(|t| t.elapsed() < SAVE_INTERVAL) {
-            return;
-        }
-        r.save_checked = Some(Instant::now());
-        let json = r.to_json();
-        if r.saved.as_deref() == Some(json.as_str()) {
-            return;
-        }
-        let path = project.repeater_path();
-        // 一時ファイルに書いてから置き換え、途中で落ちても壊れたファイルを残さない
-        let tmp = path.with_extension("json.tmp");
-        match std::fs::write(&tmp, &json).and_then(|()| std::fs::rename(&tmp, &path)) {
-            Ok(()) => r.saved = Some(json),
-            Err(e) => self.status = format!("Repeater のタブを保存できませんでした: {e}"),
-        }
     }
 
     fn close_repeater_tab(&mut self, id: u64) {
@@ -481,8 +324,8 @@ impl PxApp {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     RichText::new(
-                        "History の行を右クリック →「Repeater に送る」（または行を選んで Ctrl+R）で開きます。\
-                         Intercept で止めたリクエストからも送れます",
+                        "ログの行を右クリック →「再送信で開く」（または行を選んで Ctrl+R）で開きます。\
+                         インターセプトで止めたリクエストからも開けます",
                     )
                     .weak(),
                 )
@@ -500,7 +343,7 @@ impl PxApp {
             let uri_key = format!("repeater/{}/{}", tab.id, tab.sent);
             s.response = Some(match reader.detail(id) {
                 Ok(Some(d)) => Response::from_detail(d, &uri_key),
-                Ok(None) => Response::from_parts(None, &[], None, 0, Some(format!("History から #{id} が削除されたため、レスポンスを表示できません")), ""),
+                Ok(None) => Response::from_parts(None, &[], None, 0, Some(format!("ログから #{id} が削除されたため、レスポンスを表示できません")), ""),
                 Err(e) => Response::from_parts(None, &[], None, 0, Some(format!("#{id} を読み込めません: {e}")), ""),
             });
         }
@@ -548,13 +391,13 @@ impl PxApp {
                 send = true;
             }
             ui.checkbox(&mut tab.fix_content_length, "Content-Length を自動更新");
-            ui.toggle_value(&mut self.params.open, "パラメータ表")
+            ui.toggle_value(&mut self.params_panel.open, "パラメータ表")
                 .on_hover_text("Query・Cookie・form の Body を表で編集する（入力した値はエンコードして書き込みます）");
             if ui.button("デコード…").on_hover_text("選択中のテキストをエンコード / デコード（右クリックからも）").clicked() {
                 open_codec_now = true;
             }
-            export::copy_menu(ui, &mut copy);
-            to_intruder = ui.button("Intruder に送る").clicked();
+            copy_save::copy_menu(ui, &mut copy);
+            to_intruder = ui.button("連続送信で開く").clicked();
             if let Some(r) = tab.history.get(tab.cursor).and_then(|s| s.response.as_ref()) {
                 ui.separator();
                 match r.status {
@@ -584,13 +427,13 @@ impl PxApp {
                     let body = tab.binary_body.as_deref().unwrap_or(body.as_bytes());
                     let scheme = if o.https { "https" } else { "http" };
                     let req = crate::snippet::Request { scheme, host: &o.host, port: o.port, head: head.as_bytes(), body };
-                    self.status = export::copy_snippet(ui.ctx(), &req, what);
+                    self.status_message = copy_save::copy_snippet(ui.ctx(), &req, what);
                 }
                 None => tab.error = Some("宛先は https://host:port の形で指定してください".into()),
             }
         }
         if open_codec_now {
-            self.codec.open_with(self.selection.as_ref());
+            self.codec_window.open_with(self.text_selection.as_ref());
         }
         if let Some(e) = &tab.error {
             ui.colored_label(RED, e);
@@ -605,10 +448,10 @@ impl PxApp {
             plain: ui.visuals().text_color(),
         };
         let waiting = tab.pending.is_some() && tab.cursor + 1 == n;
-        let selection = &mut self.selection;
-        let params = &mut self.params;
+        let selection = &mut self.text_selection;
+        let params = &mut self.params_panel;
         let mut open_codec = false;
-        split::columns(ui, "repeater", |cols| {
+        split_pane::columns(ui, "repeater", |cols| {
             cols[0].strong("Request");
             if let Some(b) = &tab.binary_body {
                 cols[0].label(
@@ -673,7 +516,7 @@ impl PxApp {
                 if r.job.as_ref().is_none_or(|(m, t, _)| *m != mode || *t != theme) {
                     let text = shown_text(&r.rendered, mode);
                     let syntax = r.rendered.syntax_for(mode == ViewMode::Pretty);
-                    let job = highlight::layout_job(text, r.rendered.body_start, syntax, &[], None, &theme);
+                    let job = syntax_highlight::layout_job(text, r.rendered.body_start, syntax, &[], None, &theme);
                     r.job = Some((mode, theme.clone(), job));
                 }
                 let job = &r.job.as_ref().expect("built above").2;
@@ -691,52 +534,17 @@ impl PxApp {
         });
 
         if open_codec {
-            self.codec.open_with(self.selection.as_ref());
+            self.codec_window.open_with(self.text_selection.as_ref());
         }
         if send {
-            self.repeater_send(selected);
+            self.send_repeater_request(selected);
         }
     }
 }
 
-fn shown_text(r: &Rendered, mode: ViewMode) -> &str {
+fn shown_text(r: &RenderedMessage, mode: ViewMode) -> &str {
     match (mode, &r.pretty) {
         (ViewMode::Pretty, Some(p)) => p,
         _ => &r.text,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn saved_tabs_round_trip() {
-        let mut r = Repeater::default();
-        r.add("https://a.example".into(), "GET / HTTP/1.1\n\n".into(), None, "A".into());
-        r.add("http://b.example:8080".into(), "POST /u HTTP/1.1\n\n".into(), Some(vec![0, 0xff]), "B".into());
-        let tab = &mut r.tabs[1];
-        tab.fix_content_length = false;
-        for (i, id) in [Some(7), None].into_iter().enumerate() {
-            tab.history.push(Sent { origin: tab.origin.clone(), text: format!("v{i}"), binary_body: None, response: None, flow_id: id });
-        }
-        tab.cursor = 1;
-        r.selected = 1;
-
-        let json = r.to_json();
-        let mut back = Repeater::default();
-        back.restore(serde_json::from_str(&json).unwrap());
-        assert_eq!(back.to_json(), json, "保存した内容がそのまま戻る");
-        assert_eq!(back.selected, 1);
-        assert_eq!(back.next_id, 3, "続けて開くタブの番号は重ならない");
-        let b = &back.tabs[1];
-        assert_eq!((b.title.as_str(), b.binary_body.as_deref(), b.fix_content_length), ("#2 B", Some(&[0u8, 0xff][..]), false));
-        assert_eq!(b.history.iter().map(|s| s.flow_id).collect::<Vec<_>>(), [Some(7), None]);
-        assert!(b.history.iter().all(|s| s.response.is_none()), "レスポンスは表示するときに History から読む");
-
-        // 選んでいたタブが無い・壊れた位置でも開ける
-        let mut odd = Repeater::default();
-        odd.restore(serde_json::from_str(r#"{"selected": 9, "tabs": [{"id": 4, "title": "t", "origin": "o", "text": "x", "cursor": 5}]}"#).unwrap());
-        assert_eq!((odd.selected, odd.tabs[0].cursor, odd.tabs[0].fix_content_length), (4, 0, true));
     }
 }

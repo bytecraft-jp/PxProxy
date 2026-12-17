@@ -1,30 +1,37 @@
+mod access_check_tab;
+mod codec_window;
 mod comparer_tab;
+mod analysis;
+mod structure;
+mod copy_save;
 mod detail;
+mod editor_text;
 mod endpoints_tab;
-mod export;
 mod filter_bar;
 mod findings_tab;
+mod flow_menu;
+mod history_actions;
+mod history_search;
 mod history_tab;
+mod import_export;
 mod intercept_tab;
 mod intruder_tab;
-mod layout;
-mod list;
 mod mock_tab;
 mod params_panel;
 mod prefs;
 mod project;
 mod repeater_tab;
-mod rows;
 mod screen_map;
+mod session_settings;
 mod settings_tab;
-mod sitemap_tab;
-mod split;
+mod site_map_tab;
+mod split_pane;
 #[cfg(test)]
 mod smoke_tests;
 #[cfg(test)]
-mod screenshots;
+mod readme_screenshots;
 mod style;
-mod tasks;
+mod window_bars;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -34,19 +41,21 @@ use std::sync::atomic::AtomicBool;
 use px_proxy::{CertAuthority, ProjectSettings, ProxyContext, ProxyServer};
 use px_store::{Project, Reader};
 
-use comparer_tab::Comparer;
-use detail::{CodecWindow, Detail, Search, Selection, ViewMode};
-use endpoints_tab::Endpoints;
-use findings_tab::Findings;
+use access_check_tab::AccessCheckState;
+use codec_window::{CodecWindow, Selection};
+use comparer_tab::ComparerState;
+use detail::{Detail, DetailSearch, ViewMode};
+use endpoints_tab::EndpointsState;
+use findings_tab::FindingsState;
 use history_tab::HistoryState;
+use import_export::BackgroundTask;
 use intercept_tab::InterceptState;
-use intruder_tab::Intruder;
+use intruder_tab::IntruderState;
 use params_panel::ParamsPanel;
 use prefs::UiPrefs;
-use project::{NewProjectForm, load_recent};
-use repeater_tab::Repeater;
-use sitemap_tab::SiteMap;
-use tasks::BgTask;
+use project::{NewProjectForm, load_recent_projects};
+use repeater_tab::RepeaterState;
+use site_map_tab::SiteMapState;
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -57,7 +66,9 @@ enum Tab {
     SiteMap,
     Repeater,
     Intruder,
+    AccessCheck,
     Comparer,
+    Analysis,
     Findings,
     Endpoints,
     Settings,
@@ -72,111 +83,115 @@ impl Tab {
 
     /// 詳細ペインを出すタブ
     fn has_detail(self) -> bool {
-        matches!(self, Self::History | Self::SiteMap | Self::Findings | Self::Endpoints)
+        matches!(self, Self::History | Self::SiteMap | Self::Findings | Self::Endpoints | Self::AccessCheck)
     }
 }
 
 pub struct PxApp {
-    rt: tokio::runtime::Runtime,
-    ctx: Arc<ProxyContext>,
+    runtime: tokio::runtime::Runtime,
+    proxy_ctx: Arc<ProxyContext>,
     proxy: Option<ProxyServer>,
-    listen: String,
+    listen_addr: String,
 
     project: Option<Project>,
     reader: Option<Reader>,
     /// writer がコミットしたら立つ。UI はこれを見て差分を取りに行く。
-    dirty: Arc<AtomicBool>,
+    store_changed: Arc<AtomicBool>,
     egui_ctx: egui::Context,
-    recent: Vec<PathBuf>,
-    new_project: Option<NewProjectForm>,
+    recent_projects: Vec<PathBuf>,
+    new_project_form: Option<NewProjectForm>,
 
     /// History / サイトマップの一覧
     history: HistoryState,
     /// 詳細を表示している行
-    selected: Option<i64>,
+    selected_flow_id: Option<i64>,
     detail: Option<Detail>,
     /// 詳細ペインの希望の表示方法 [Request, Response]
-    view_pref: [ViewMode; 2],
-    search: Search,
+    preferred_view_modes: [ViewMode; 2],
+    detail_search: DetailSearch,
     /// 詳細ペインで最後に選択したテキスト（デコード窓の入力に使う）
-    selection: Option<Selection>,
-    codec: CodecWindow,
+    text_selection: Option<Selection>,
+    codec_window: CodecWindow,
     /// Repeater / Intercept のパラメータの表
-    params: ParamsPanel,
+    params_panel: ParamsPanel,
     /// 実行中のバックグラウンド処理（エクスポート / インポート）
-    task: Option<BgTask>,
+    background_task: Option<BackgroundTask>,
 
     tab: Tab,
     settings: ProjectSettings,
     settings_error: Option<String>,
     /// Intercept の停止中キューと編集中の内容
     intercept: InterceptState,
-    repeater: Repeater,
-    intruder: Intruder,
-    site_map: SiteMap,
-    findings: Findings,
-    endpoints: Endpoints,
-    comparer: Comparer,
+    repeater: RepeaterState,
+    intruder: IntruderState,
+    access_check: AccessCheckState,
+    site_map: SiteMapState,
+    findings: FindingsState,
+    endpoints: EndpointsState,
+    analysis: analysis::State,
+    comparer: ComparerState,
     /// テーマ・文字の大きさ
-    prefs: UiPrefs,
+    ui_prefs: UiPrefs,
 
-    status: String,
+    status_message: String,
 }
 
 impl PxApp {
-    pub fn new(egui_ctx: egui::Context, opts: crate::cli::LaunchOptions) -> Result<Self, DynError> {
+    pub fn new(egui_ctx: egui::Context, opts: crate::launch_options::LaunchOptions) -> Result<Self, DynError> {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("px-net").build()?;
         let ca = Arc::new(CertAuthority::load_or_create(CertAuthority::default_dir())?);
         let ctx = ProxyContext::new(ca)?;
         let repaint = egui_ctx.clone();
-        ctx.interceptor().set_notify(Some(Arc::new(move || repaint.request_repaint())));
+        ctx.interceptor().set_change_listener(Some(Arc::new(move || repaint.request_repaint())));
         let prefs = UiPrefs::load();
         prefs.apply(&egui_ctx);
         let mut app = Self {
-            rt,
-            ctx,
+            runtime: rt,
+            proxy_ctx: ctx,
             proxy: None,
-            listen: "127.0.0.1:8080".into(),
+            listen_addr: "127.0.0.1:8080".into(),
             project: None,
             reader: None,
-            dirty: Arc::new(AtomicBool::new(false)),
+            store_changed: Arc::new(AtomicBool::new(false)),
             egui_ctx,
-            recent: load_recent(),
-            new_project: None,
+            recent_projects: load_recent_projects(),
+            new_project_form: None,
             history: HistoryState::default(),
-            selected: None,
+            selected_flow_id: None,
             detail: None,
-            view_pref: [ViewMode::Pretty; 2],
-            search: Search::default(),
-            selection: None,
-            codec: CodecWindow::default(),
-            params: ParamsPanel::default(),
-            task: None,
+            preferred_view_modes: [ViewMode::Pretty; 2],
+            detail_search: DetailSearch::default(),
+            text_selection: None,
+            codec_window: CodecWindow::default(),
+            params_panel: ParamsPanel::default(),
+            background_task: None,
             tab: Tab::History,
             settings: ProjectSettings::default(),
             settings_error: None,
             intercept: InterceptState::default(),
-            repeater: Repeater::default(),
-            intruder: Intruder::default(),
-            site_map: SiteMap::default(),
-            findings: Findings::default(),
-            endpoints: Endpoints::default(),
-            comparer: Comparer::default(),
-            prefs,
-            status: "案件を作成するか、既存の案件を開いてください".into(),
+            repeater: RepeaterState::default(),
+            intruder: IntruderState::default(),
+            access_check: AccessCheckState::default(),
+            site_map: SiteMapState::default(),
+            findings: FindingsState::default(),
+            endpoints: EndpointsState::default(),
+            analysis: Default::default(),
+            comparer: ComparerState::default(),
+            ui_prefs: prefs,
+            status_message: "案件を作成するか、既存の案件を開いてください".into(),
         };
         app.apply_launch(opts);
         Ok(app)
     }
 
     /// コマンドラインで指定された案件を開き、必要ならプロキシを開始する。
-    fn apply_launch(&mut self, opts: crate::cli::LaunchOptions) {
+    fn apply_launch(&mut self, opts: crate::launch_options::LaunchOptions) {
         if let Some(listen) = opts.listen {
-            self.listen = listen;
+            self.listen_addr = listen;
         }
         let Some(dir) = opts.project else { return };
-        if dir.join("project.toml").exists() {
-            self.open_dir(dir);
+        if px_store::Project::is_project_dir(&dir) {
+            self.open_project_dir(dir);
         } else {
             self.create_project(dir);
         }
@@ -189,30 +204,30 @@ impl PxApp {
 
     fn start_proxy(&mut self) {
         if self.project.is_none() {
-            self.status = "先に案件を作成するか開いてください".into();
+            self.status_message = "先に案件を作成するか開いてください".into();
             return;
         }
-        let addr: SocketAddr = match self.listen.trim().parse() {
+        let addr: SocketAddr = match self.listen_addr.trim().parse() {
             Ok(a) => a,
             Err(e) => {
-                self.status = format!("待受アドレスが不正です: {e}");
+                self.status_message = format!("待受アドレスが不正です: {e}");
                 return;
             }
         };
-        match self.rt.block_on(ProxyServer::bind(addr, self.ctx.clone())) {
+        match self.runtime.block_on(ProxyServer::bind(addr, self.proxy_ctx.clone())) {
             Ok(p) => {
-                self.status = format!("プロキシ待受開始: {}", p.local_addr());
+                self.status_message = format!("プロキシ待受開始: {}", p.local_addr());
                 self.proxy = Some(p);
             }
-            Err(e) => self.status = format!("待受に失敗しました ({addr}): {e}"),
+            Err(e) => self.status_message = format!("待受に失敗しました ({addr}): {e}"),
         }
     }
 
     fn stop_proxy(&mut self) {
         if let Some(p) = self.proxy.take() {
-            let _guard = self.rt.enter();
+            let _guard = self.runtime.enter();
             p.stop();
-            self.status = "プロキシを停止しました".into();
+            self.status_message = "プロキシを停止しました".into();
         }
     }
 }
@@ -220,12 +235,13 @@ impl PxApp {
 impl eframe::App for PxApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.refresh();
+        self.refresh_history();
         self.refresh_held();
         self.poll_task();
         self.poll_repeater();
         self.poll_intruder();
-        self.handle_keys(&ctx);
+        self.poll_access_check();
+        self.handle_history_keys(&ctx);
         if self.tab == Tab::Findings {
             self.refresh_findings(&ctx);
         }
@@ -233,18 +249,18 @@ impl eframe::App for PxApp {
             self.refresh_endpoints(&ctx);
         }
         if self.tab.has_detail()
-            && self.new_project.is_none()
-            && let Some(id) = self.selected
+            && self.new_project_form.is_none()
+            && let Some(id) = self.selected_flow_id
             && ctx.input_mut(|i| i.consume_shortcut(&repeater_tab::SEND_TO_REPEATER_KEY))
         {
             self.send_to_repeater(id);
         }
         if self.tab.has_detail()
             && self.detail.is_some()
-            && self.new_project.is_none()
+            && self.new_project_form.is_none()
             && ctx.input_mut(|i| i.consume_shortcut(&detail::SEARCH_KEY))
         {
-            self.search.focus();
+            self.detail_search.focus();
         }
 
         egui::Panel::top("top").show(ui, |ui| {
@@ -276,7 +292,7 @@ impl eframe::App for PxApp {
                         .resizable(true)
                         .default_size(380.0)
                         .min_size(200.0)
-                        .show(ui, |ui| self.findings_list(ui));
+                        .show(ui, |ui| self.finding_groups_panel(ui));
                 }
                 _ => {}
             }
@@ -305,10 +321,13 @@ impl eframe::App for PxApp {
                     });
                 }
                 Tab::Findings => {
-                    egui::CentralPanel::default_margins().show(ui, |ui| self.findings_items(ui));
+                    egui::CentralPanel::default_margins().show(ui, |ui| self.finding_flows_table(ui));
                 }
                 Tab::Endpoints => {
                     egui::CentralPanel::default_margins().show(ui, |ui| self.endpoints_table(ui));
+                }
+                Tab::Analysis => {
+                    egui::CentralPanel::default_margins().show(ui, |ui| self.analysis_tab(ui));
                 }
                 Tab::Comparer => {
                     egui::CentralPanel::default_margins().show(ui, |ui| self.comparer_tab(ui));
@@ -322,6 +341,9 @@ impl eframe::App for PxApp {
                 Tab::Intruder => {
                     egui::CentralPanel::default_margins().show(ui, |ui| self.intruder_tab(ui));
                 }
+                Tab::AccessCheck => {
+                    egui::CentralPanel::default_margins().show(ui, |ui| self.access_check_tab(ui));
+                }
                 Tab::Settings => {
                     egui::CentralPanel::default_margins().show(ui, |ui| self.settings_tab(ui));
                 }
@@ -330,7 +352,7 @@ impl eframe::App for PxApp {
                 }
             }
         } else {
-            egui::CentralPanel::default_margins().show(ui, |ui| self.welcome(ui));
+            egui::CentralPanel::default_margins().show(ui, |ui| self.welcome_screen(ui));
         }
         self.new_project_window(&ctx);
         self.codec_window(&ctx);
@@ -339,7 +361,7 @@ impl eframe::App for PxApp {
 
     fn on_exit(&mut self) {
         // 書きかけの zip / 展開途中のフォルダを残さないよう中止して待つ
-        if let Some(t) = self.task.take() {
+        if let Some(t) = self.background_task.take() {
             t.cancel_and_wait();
         }
         self.close_project();
