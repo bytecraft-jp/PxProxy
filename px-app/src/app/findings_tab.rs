@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Layout, RichText};
 use egui_extras::{Column, TableBuilder};
+use px_store::versions::{self, VersionRow};
 use px_store::{Finding, FindingGroup, Severity, passive};
 
 use super::flow_menu::{MenuContext, flow_menu};
@@ -39,6 +40,8 @@ pub(super) struct FindingsState {
     detail_filter: Option<String>,
     /// パッシブチェックの進み具合 (調べ終えた数, 全体)
     progress: (i64, i64),
+    /// 開いているバージョン一覧の窓
+    versions: Option<Vec<VersionRow>>,
 }
 
 impl FindingsState {
@@ -142,6 +145,7 @@ impl PxApp {
         let f = &mut self.findings;
         let mut select = None;
         let mut rescan = false;
+        let mut open_versions = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong("パッシブチェック");
             if ui
@@ -153,6 +157,9 @@ impl PxApp {
             }
             if ui.button("再スキャン").on_hover_text("記録済みの通信をすべて調べ直します").clicked() {
                 rescan = true;
+            }
+            if ui.button("バージョン一覧").on_hover_text("ホストごとの製品とバージョンを一覧にします（報告書用の CSV・脆弱性の検索リンク）").clicked() {
+                open_versions = true;
             }
         });
         let (done, total) = f.progress;
@@ -194,6 +201,10 @@ impl PxApp {
             f.dirty = true;
             f.loaded_at = None;
         }
+        if open_versions {
+            self.load_versions();
+        }
+        self.versions_window(ui.ctx());
         if rescan && let Some(p) = &self.project {
             p.sink().rescan_passive();
             self.status_message = "パッシブチェックをやり直しています".into();
@@ -307,6 +318,108 @@ impl PxApp {
         }
         if let Some(action) = flow_action {
             action.apply(self);
+        }
+    }
+
+    /// 「使われている技術」の検出を全ホストから読み、製品とバージョンの一覧にする。
+    fn load_versions(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        let scoped = self.findings.in_scope_only;
+        let result = (|| -> px_store::Result<Vec<VersionRow>> {
+            let upto = reader.passive_upto()?;
+            let mut items: Vec<(String, Finding)> = Vec::new();
+            for g in reader.finding_groups_between(scoped, 0, upto)?.into_iter().filter(|g| g.check == "tech") {
+                items.extend(reader.findings_between("tech", &g.host, scoped, 0, upto)?.into_iter().map(|f| (g.host.clone(), f)));
+            }
+            Ok(versions::version_report(items.iter().map(|(h, f)| (h.as_str(), f.detail.as_str(), f.flow_id))))
+        })();
+        match result {
+            Ok(rows) => {
+                self.status_message = format!("バージョン一覧: {} 行", rows.len());
+                self.findings.versions = Some(rows);
+            }
+            Err(e) => self.status_message = format!("検出の読み込みに失敗: {e}"),
+        }
+    }
+
+    fn versions_window(&mut self, ctx: &egui::Context) {
+        let Some(rows) = &self.findings.versions else { return };
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new("製品とバージョン").open(&mut open).default_size([860.0, 420.0]).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("CSV をコピー").clicked() {
+                    ui.ctx().copy_text(versions::to_csv(rows));
+                }
+                save = ui.button("CSV で保存…").clicked();
+                ui.label(format!("{} 行", rows.len()));
+            });
+            ui.label(
+                RichText::new("記録した応答のヘッダ・本文から推測したものです（通信は送りません）。バージョンを隠していても、ほかの手掛かりで判定できることがあります。検索リンクで公開されている脆弱性を確認してください。")
+                    .small()
+                    .weak(),
+            );
+            ui.separator();
+            let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+            TableBuilder::new(ui)
+                .id_salt("version_rows")
+                .striped(true)
+                .resizable(true)
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .column(Column::initial(180.0).clip(true))
+                .column(Column::initial(160.0).clip(true))
+                .column(Column::initial(90.0).clip(true))
+                .column(Column::initial(300.0).clip(true))
+                .column(Column::exact(56.0))
+                .column(Column::remainder().at_least(60.0))
+                .header(row_h, |mut h| {
+                    for t in ["ホスト", "製品", "バージョン", "根拠", "通信数", "調べる"] {
+                        h.col(|ui| {
+                            ui.strong(t);
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(row_h, rows.len(), |mut row| {
+                        let r = &rows[row.index()];
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(&r.host).truncate());
+                        });
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(RichText::new(&r.product).strong()).truncate());
+                        });
+                        row.col(|ui| {
+                            if r.version.is_empty() {
+                                ui.label(RichText::new("不明").weak());
+                            } else {
+                                ui.label(RichText::new(&r.version).monospace());
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(RichText::new(&r.evidence).monospace()).truncate()).on_hover_text(&r.evidence);
+                        });
+                        row.col(|ui| {
+                            ui.label(r.flows.to_string());
+                        });
+                        row.col(|ui| {
+                            for (name, url) in versions::search_links(&r.product, &r.version) {
+                                ui.hyperlink_to(name, url);
+                            }
+                        });
+                    });
+                });
+        });
+        if save && let Some(path) = rfd::FileDialog::new().set_title("バージョン一覧を保存").set_file_name("versions.csv").add_filter("CSV", &["csv"]).save_file() {
+            // Excel で文字化けしないよう BOM を付ける
+            let mut bytes = "\u{feff}".as_bytes().to_vec();
+            bytes.extend_from_slice(versions::to_csv(rows).as_bytes());
+            self.status_message = match std::fs::write(&path, bytes) {
+                Ok(()) => format!("保存しました: {}", path.display()),
+                Err(e) => format!("保存に失敗: {e}"),
+            };
+        }
+        if !open {
+            self.findings.versions = None;
         }
     }
 

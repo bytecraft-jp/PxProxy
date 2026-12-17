@@ -114,6 +114,7 @@ impl PxApp {
         let mut passthrough_add: Option<String> = None;
         let mut flow_action = None;
         let mut to_access_check = None;
+        let mut to_active_check = None;
         let mut to_har: Option<Vec<i64>> = None;
         // (id, 確定したメモ)。None は取り消し
         let mut note_done: Option<Option<(i64, String)>> = None;
@@ -223,6 +224,9 @@ impl PxApp {
                             FlowSource::Intruder => {
                                 ui.label(RichText::new("連続送信").weak());
                             }
+                            FlowSource::Check => {
+                                ui.label(RichText::new("能動チェック").weak());
+                            }
                             FlowSource::AccessCheck => {
                                 ui.label(RichText::new("権限チェック").weak());
                             }
@@ -289,6 +293,9 @@ impl PxApp {
                         if ui.button(format!("権限チェックに追加（{what}）")).clicked() {
                             to_access_check = Some(targets.clone());
                         }
+                        if ui.button(format!("能動チェックに追加（{what}）")).clicked() {
+                            to_active_check = Some(targets.clone());
+                        }
                         if ui.button(format!("HAR に保存…（{what}）")).clicked() {
                             to_har = Some(targets.clone());
                         }
@@ -330,6 +337,9 @@ impl PxApp {
         }
         if let Some(ids) = to_access_check {
             self.add_to_access_check(&ids);
+        }
+        if let Some(ids) = to_active_check {
+            self.add_to_active_check(&ids);
         }
         if let Some(ids) = to_har {
             self.menu_export_har(ids);

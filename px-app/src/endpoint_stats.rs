@@ -130,7 +130,7 @@ impl EndpointAggregate {
             let (path, params) = normalize(&r.target);
             let key = EndpointKey { host: r.host.clone(), scheme: r.scheme.clone(), port: r.port, path, method: r.method.clone() };
             self.flow_keys.insert(r.id, key.clone());
-            if matches!(r.source, FlowSource::Repeater | FlowSource::Intruder | FlowSource::AccessCheck) {
+            if matches!(r.source, FlowSource::Repeater | FlowSource::Intruder | FlowSource::AccessCheck | FlowSource::Check) {
                 self.sent.insert(key.clone());
                 if !include_sent { continue; }
             }

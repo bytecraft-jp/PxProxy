@@ -4,6 +4,7 @@ use egui::Modifiers;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use px_proxy::access_check::Verdict;
+use px_proxy::active_check::Finding as ActiveFinding;
 use px_store::{Filter, FlowSource, RowColor, NewFlow, Project, SiteFilter, WsMessage};
 
 use super::intercept_tab::Editor;
@@ -439,4 +440,25 @@ fn every_tab_renders_recorded_traffic() {
     h.run_steps(3);
     let sent = h.state().selected_flow_id.unwrap();
     assert_eq!(h.state().reader.as_ref().unwrap().detail(sent).unwrap().unwrap().summary.source, FlowSource::AccessCheck);
+
+    // 能動チェック: 更新系は許可するまで送らず、許可すると同時に送り、どれも成功したら要確認にする
+    h.state_mut().add_to_active_check(&[id]);
+    h.state_mut().active_check.use_race(2, false);
+    h.state_mut().tab = Tab::ActiveCheck;
+    h.run_steps(3);
+    assert!(has_label(&h, "能動チェック"));
+    h.get_by_label("▶ 開始").click();
+    wait_until(&mut h, |a| !a.active_check.running() && !a.active_check.findings().is_empty());
+    assert_eq!(h.state().active_check.findings(), [ActiveFinding::Skipped]);
+    h.state_mut().active_check.use_race(2, true);
+    h.run_steps(2);
+    h.get_by_label("▶ 開始").click();
+    wait_until(&mut h, |a| !a.active_check.running() && a.active_check.findings() == [ActiveFinding::Interesting]);
+    h.run_steps(3);
+    assert!(has_label(&h, "2/2 件が 2xx。重複して成功していないか確認してください"));
+    wait_until(&mut h, |a| a.history.total == 8);
+    h.get_by_label("2/2 件が 2xx。重複して成功していないか確認してください").click();
+    h.run_steps(3);
+    let sent = h.state().selected_flow_id.unwrap();
+    assert_eq!(h.state().reader.as_ref().unwrap().detail(sent).unwrap().unwrap().summary.source, FlowSource::Check);
 }

@@ -199,6 +199,7 @@ fn source_name(s: FlowSource) -> &'static str {
         FlowSource::Mock => "mock",
         FlowSource::Import => "import",
         FlowSource::AccessCheck => "access-check",
+        FlowSource::Check => "check",
     }
 }
 

@@ -241,7 +241,7 @@ impl Reflection {
 }
 
 /// `payload` が現れる箇所を探す。文字ごとに、そのまま・HTML・JSON・URL のエスケープのどれでもよい。
-fn find_reflection(body: &str, payload: &str) -> Option<(Reflection, Vec<Range<usize>>)> {
+pub(crate) fn find_reflection(body: &str, payload: &str) -> Option<(Reflection, Vec<Range<usize>>)> {
     let first = payload.chars().next()?;
     let mut result = Reflection::default();
     let mut ranges = Vec::new();

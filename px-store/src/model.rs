@@ -16,6 +16,8 @@ pub enum FlowSource {
     Import = 5,
     /// 権限チェックで、利用者を変えて送り直した通信
     AccessCheck = 6,
+    /// 能動チェック（レース・連番 ID・隠しファイル・記号 / エンコードのチェック）で送った通信
+    Check = 7,
 }
 
 impl FlowSource {
@@ -27,6 +29,7 @@ impl FlowSource {
             4 => Self::Mock,
             5 => Self::Import,
             6 => Self::AccessCheck,
+            7 => Self::Check,
             _ => Self::Proxy,
         }
     }

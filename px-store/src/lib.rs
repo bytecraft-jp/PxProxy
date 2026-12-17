@@ -26,6 +26,7 @@ mod reader;
 mod schema;
 mod text;
 pub mod url;
+pub mod versions;
 mod writer;
 
 pub use body_store::INLINE_THRESHOLD;

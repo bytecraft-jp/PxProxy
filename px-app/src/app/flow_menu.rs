@@ -9,6 +9,7 @@ pub(super) enum FlowAction {
     Intruder(i64),
     Compare(i64),
     AccessCheck(i64),
+    ActiveCheck(i64),
     Session(i64, SessionUse),
     Copy(i64, CopyAs),
 }
@@ -26,6 +27,7 @@ pub(super) fn flow_menu(ui: &mut egui::Ui, id: i64, context: MenuContext) -> Opt
     let compare = if history { compare.on_hover_text("2 件追加すると差分を表示します") } else { compare };
     // ログでは、選択した複数の行をまとめて追加する項目を別に出す
     let access_check = !history && ui.button("権限チェックに追加").clicked();
+    let active_check = !history && ui.button("能動チェックに追加").clicked();
     let mut session = None;
     ui.menu_button("セッション維持に使う", |ui| {
         if ui.button("ログインのリクエストに追加").clicked() {
@@ -45,6 +47,8 @@ pub(super) fn flow_menu(ui: &mut egui::Ui, id: i64, context: MenuContext) -> Opt
         Some(FlowAction::Compare(id))
     } else if access_check {
         Some(FlowAction::AccessCheck(id))
+    } else if active_check {
+        Some(FlowAction::ActiveCheck(id))
     } else if let Some(purpose) = session {
         Some(FlowAction::Session(id, purpose))
     } else {
@@ -59,6 +63,7 @@ impl FlowAction {
             Self::Intruder(id) => app.send_to_intruder(id),
             Self::Compare(id) => app.send_to_comparer(id),
             Self::AccessCheck(id) => app.add_to_access_check(&[id]),
+            Self::ActiveCheck(id) => app.add_to_active_check(&[id]),
             Self::Session(id, purpose) => app.use_for_session(id, purpose),
             Self::Copy(id, format) => app.copy_request(id, format),
         }

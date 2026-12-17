@@ -1,6 +1,7 @@
 //! HTTP/1.1 MITM プロキシ。キャプチャしたフローは `px_store::FlowSink` へ送る。
 
 pub mod access_check;
+pub mod active_check;
 pub mod ca;
 mod connection_limiter;
 pub mod http1;

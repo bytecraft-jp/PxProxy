@@ -179,6 +179,7 @@ impl PxApp {
                 (Tab::Repeater, repeater),
                 (Tab::Intruder, RichText::new(if self.intruder.running() { "連続送信 …" } else { "連続送信" })),
                 (Tab::AccessCheck, RichText::new(if self.access_check.running() { "権限チェック …" } else { "権限チェック" })),
+                (Tab::ActiveCheck, RichText::new(if self.active_check.running() { "能動チェック …" } else { "能動チェック" })),
                 (Tab::Comparer, comparer),
                 (Tab::Analysis, RichText::new("通信分析")),
                 (Tab::Mock, RichText::new("ダミーサーバ")),

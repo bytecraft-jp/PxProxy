@@ -1,4 +1,5 @@
 mod access_check_tab;
+mod active_check_tab;
 mod codec_window;
 mod comparer_tab;
 mod analysis;
@@ -42,6 +43,7 @@ use px_proxy::{CertAuthority, ProjectSettings, ProxyContext, ProxyServer};
 use px_store::{Project, Reader};
 
 use access_check_tab::AccessCheckState;
+use active_check_tab::ActiveCheckState;
 use codec_window::{CodecWindow, Selection};
 use comparer_tab::ComparerState;
 use detail::{Detail, DetailSearch, ViewMode};
@@ -67,6 +69,7 @@ enum Tab {
     Repeater,
     Intruder,
     AccessCheck,
+    ActiveCheck,
     Comparer,
     Analysis,
     Findings,
@@ -83,7 +86,7 @@ impl Tab {
 
     /// 詳細ペインを出すタブ
     fn has_detail(self) -> bool {
-        matches!(self, Self::History | Self::SiteMap | Self::Findings | Self::Endpoints | Self::AccessCheck)
+        matches!(self, Self::History | Self::SiteMap | Self::Findings | Self::Endpoints | Self::AccessCheck | Self::ActiveCheck)
     }
 }
 
@@ -125,6 +128,7 @@ pub struct PxApp {
     repeater: RepeaterState,
     intruder: IntruderState,
     access_check: AccessCheckState,
+    active_check: ActiveCheckState,
     site_map: SiteMapState,
     findings: FindingsState,
     endpoints: EndpointsState,
@@ -172,6 +176,7 @@ impl PxApp {
             repeater: RepeaterState::default(),
             intruder: IntruderState::default(),
             access_check: AccessCheckState::default(),
+            active_check: ActiveCheckState::default(),
             site_map: SiteMapState::default(),
             findings: FindingsState::default(),
             endpoints: EndpointsState::default(),
@@ -241,6 +246,7 @@ impl eframe::App for PxApp {
         self.poll_repeater();
         self.poll_intruder();
         self.poll_access_check();
+        self.poll_active_check();
         self.handle_history_keys(&ctx);
         if self.tab == Tab::Findings {
             self.refresh_findings(&ctx);
@@ -343,6 +349,9 @@ impl eframe::App for PxApp {
                 }
                 Tab::AccessCheck => {
                     egui::CentralPanel::default_margins().show(ui, |ui| self.access_check_tab(ui));
+                }
+                Tab::ActiveCheck => {
+                    egui::CentralPanel::default_margins().show(ui, |ui| self.active_check_tab(ui));
                 }
                 Tab::Settings => {
                     egui::CentralPanel::default_margins().show(ui, |ui| self.settings_tab(ui));

@@ -101,6 +101,7 @@ impl PxApp {
         self.clear_repeater();
         self.clear_intruder();
         self.clear_access_check();
+        self.clear_active_check();
         self.proxy_ctx.set_sink(None);
         self.history.search.cancel();
         self.history.search = Default::default();
