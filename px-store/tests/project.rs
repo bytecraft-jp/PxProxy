@@ -66,11 +66,16 @@ fn write_read_export_import() {
     assert_eq!(reader.detail(ids[1]).unwrap().unwrap().res_body, large);
 
     let zip = tmp.path().join("a.zip");
+    std::fs::create_dir_all(project.intruder_history_dir()).unwrap();
+    std::fs::write(project.intruder_history_dir().join("saved.json"), r#"{"results":[]}"#).unwrap();
+    std::fs::write(project.intruder_history_dir().join("partial.tmp"), "incomplete").unwrap();
     project.export_zip(&zip).unwrap();
     drop(reader);
     project.close();
 
     let imported = Project::import_zip(&zip, tmp.path().join("b.pxproj"), None).unwrap();
+    assert_eq!(std::fs::read_to_string(imported.intruder_history_dir().join("saved.json")).unwrap(), r#"{"results":[]}"#);
+    assert!(!imported.intruder_history_dir().join("partial.tmp").exists());
     assert_eq!(std::fs::read_to_string(imported.intruder_path()).unwrap(), r#"{"config":{"kind":"Sniper"},"results":[]}"#);
     let r = imported.reader().unwrap();
     assert_eq!(r.count().unwrap(), 3);

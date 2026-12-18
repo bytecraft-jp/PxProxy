@@ -36,10 +36,6 @@ impl PxApp {
         if self.history.filter.in_scope_only {
             self.reset_history_search();
         }
-        if self.site_map.in_scope_only {
-            self.site_map.reset();
-            self.reset_history_search();
-        }
         self.findings.reload();
         if self.endpoints.in_scope_only {
             self.endpoints.reset();
@@ -89,12 +85,25 @@ impl PxApp {
 
     pub(super) fn settings_tab(&mut self, ui: &mut egui::Ui) {
         let mut s = self.settings.clone();
+        let mut jump = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("設定へ移動");
+            for name in ["診断範囲", "保留ルール", "名前解決", "接続制限", "上流", "TLS", "セッション", "記録容量"] {
+                if ui.button(name).clicked() { jump = Some(name); }
+            }
+        });
+        ui.small("この案件の設定は変更時に自動保存されます。");
+        ui.separator();
+        let anchor = |ui: &egui::Ui, name: &str| {
+            if jump == Some(name) { ui.scroll_to_cursor(Some(egui::Align::TOP)); }
+        };
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(900.0);
+            anchor(ui, "診断範囲");
             ui.heading("診断対象（ホスト・パス）");
             ui.label(
                 RichText::new(
-                    "この案件で診断するホスト・パスの範囲です。「含める」が空なら全ホストが対象になります。ホストは * と ? のワイルドカード（例: *.example.com）、パスは前方一致で、「除外」が優先されます。",
+                    "この案件で診断するホスト・パスの範囲です。「含める」が空の場合、ログの絞り込みでは全ホストを含みます。権限チェック・能動チェックの送信は無効です。ホストは * と ? のワイルドカード（例: *.example.com）、パスは前方一致で、「除外」が優先されます。",
                 )
                 .weak(),
             );
@@ -107,6 +116,7 @@ impl PxApp {
 
             ui.add_space(16.0);
             ui.separator();
+            anchor(ui, "保留ルール");
             ui.heading("インターセプトルール");
             let r = &mut s.intercept;
             ui.checkbox(&mut r.only_in_scope, "診断対象の通信だけ止める");
@@ -146,6 +156,7 @@ impl PxApp {
 
             ui.add_space(16.0);
             ui.separator();
+            anchor(ui, "名前解決");
             ui.heading("hosts（名前解決の上書き）");
             ui.label(
                 RichText::new(
@@ -166,6 +177,7 @@ impl PxApp {
 
             ui.add_space(16.0);
             ui.separator();
+            anchor(ui, "接続制限");
             ui.heading("接続の制限");
             ui.label(
                 RichText::new(
@@ -185,6 +197,7 @@ impl PxApp {
 
             ui.add_space(16.0);
             ui.separator();
+            anchor(ui, "上流");
             ui.heading("上流プロキシ");
             ui.label(
                 RichText::new(
@@ -225,6 +238,7 @@ impl PxApp {
 
             ui.add_space(16.0);
             ui.separator();
+            anchor(ui, "TLS");
             ui.heading("TLS パススルー（復号しないホスト）");
             ui.label(
                 RichText::new(
@@ -242,12 +256,14 @@ impl PxApp {
 
             ui.add_space(16.0);
             ui.separator();
+            anchor(ui, "セッション");
             if session_section(ui, &mut s.session, self.proxy_ctx.relogin_stopped()) {
                 self.proxy_ctx.allow_relogin();
             }
 
             ui.add_space(16.0);
             ui.separator();
+            anchor(ui, "記録容量");
             ui.heading("記録");
             ui.label(
                 RichText::new(
@@ -261,10 +277,17 @@ impl PxApp {
             });
 
             ui.add_space(12.0);
-            if ui.button("既定値に戻す").clicked() {
-                // ダミーサーバと権限チェックは別タブで設定するので残す
-                s = ProjectSettings { mock_servers: s.mock_servers.clone(), access_check: s.access_check.clone(), ..Default::default() };
-            }
+            ui.menu_button("このタブの設定を初期化…", |ui| {
+                ui.label("このタブの全項目が既定値に戻ります。元に戻せません。");
+                ui.label("ダミーサーバと権限チェックの設定は残ります。");
+                ui.horizontal(|ui| {
+                    if ui.button("キャンセル").clicked() { ui.close(); }
+                    if ui.button("初期化する").clicked() {
+                        s = ProjectSettings { mock_servers: s.mock_servers.clone(), access_check: s.access_check.clone(), ..Default::default() };
+                        ui.close();
+                    }
+                });
+            });
             ui.label(RichText::new("設定は案件フォルダの settings.toml に保存され、zip エクスポートにも含まれます。").small().weak());
         });
         if s != self.settings {

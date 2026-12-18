@@ -81,8 +81,9 @@ mod tests {
 
     #[test]
     fn datetime_format() {
-        let _ = LOCAL_OFFSET.set(UtcOffset::UTC);
-        let us = 1_791_455_696_789_000; // 2026-10-08 10:34:56.789 UTC
+        // 並列テストで共有するタイムゾーンを変更せず、ローカル時刻で 10:34:56.789 になる入力にする。
+        let offset_us = i64::from(local(0).offset().whole_seconds()) * 1_000_000;
+        let us = 1_791_455_696_789_000 - offset_us;
         assert_eq!(format_datetime(us), "2026-10-08 10:34:56.789");
         assert_eq!(format_time_short(us), "10-08 10:34:56");
         assert_eq!(format_clock(us), "10:34:56.789");

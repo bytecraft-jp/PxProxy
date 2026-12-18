@@ -8,7 +8,7 @@ use px_store::{
 };
 
 use super::style::{RED, chip, row_display_color};
-use super::PxApp;
+use super::{PxApp, Tab};
 
 /// 数値の条件の入力欄（空欄は指定なし）。`Filter` には解釈した値を入れる。
 #[derive(Default)]
@@ -102,6 +102,82 @@ fn color_chip(ui: &mut egui::Ui, mask: &mut u32, h: RowColor) {
 }
 
 impl PxApp {
+    /// 「ログ」の上部: 絞り込み条件と、その結果を見る表示の切り替え。
+    pub(super) fn log_header(&mut self, ui: &mut egui::Ui) {
+        self.filter_bar(ui);
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            let h = &self.history;
+            ui.strong(format!("条件に一致 {} 件", h.ids.len()));
+            ui.label(RichText::new(format!("/ 記録 全 {} 件", h.total)).weak());
+            if h.scanning {
+                ui.spinner();
+                ui.label(format!("検索中… #{} まで", h.last_id));
+            }
+            ui.separator();
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+            let views = [
+                (Tab::History, "一覧", "条件に一致する通信を時刻順に並べます"),
+                (Tab::SiteMap, "サイトマップ", "条件に一致する通信を、ホスト → パス（または画面の遷移）のツリーにします"),
+                (Tab::Analysis, "通信分析", "条件に一致する通信を、横断検索・応答のグループ・タイムライン・Cookie の履歴で調べます"),
+            ];
+            for (tab, label, tip) in views {
+                let on = self.tab == tab;
+                let text = if on { RichText::new(label).strong() } else { RichText::new(label) };
+                if ui.add(egui::Button::selectable(on, text)).on_hover_text(tip).clicked() {
+                    self.tab = tab;
+                    self.text_selection = None;
+                }
+            }
+        });
+    }
+
+    /// 一覧の上: 一覧に出している行への操作と、追従・選択。
+    pub(super) fn list_header(&mut self, ui: &mut egui::Ui) {
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            if self.history.narrowed.is_some() {
+                let place = match self.site_map.view {
+                    super::site_map_tab::SiteView::Path => self.site_map.selected.as_ref().map(|s| format!("{}{}", s.host, if s.path.is_empty() { "/" } else { &s.path })),
+                    super::site_map_tab::SiteView::Screen => self.site_map.screens.selected.as_ref().map(|k| format!("画面 {} {}", k.method, k.path)),
+                };
+                ui.strong(format!("ツリーで選んだ {}", place.unwrap_or_default()));
+                if ui.small_button("選択を外す").clicked() {
+                    self.site_map.selected = None;
+                    self.site_map.screens.selected = None;
+                }
+                ui.separator();
+            }
+            let rows = self.history.rows().len();
+            ui.label(format!("一覧の {rows} 件を"));
+            ui.add_enabled_ui(rows > 0, |ui| {
+                if ui.button("HAR に保存…").clicked() {
+                    action = Some(0);
+                }
+                if ui.button("権限チェックに追加").on_hover_text("登録するだけで、送信はしません").clicked() {
+                    action = Some(1);
+                }
+                if ui.button("能動チェックに追加").on_hover_text("登録するだけで、送信はしません").clicked() {
+                    action = Some(2);
+                }
+            });
+            ui.separator();
+            ui.checkbox(&mut self.history.follow, "末尾に追従").on_hover_text("新しい通信が届いたら、一覧の最後までスクロールします");
+            if !self.history.picked.is_empty() {
+                ui.separator();
+                ui.label(format!("{} 行を選択中", self.history.picked.len()))
+                    .on_hover_text("右クリックで、選んだ行だけを色付け・削除・チェックに追加できます（Ctrl+クリックで追加 / 解除、Shift+クリックで範囲、Ctrl+A ですべて）");
+            }
+        });
+        let rows = self.history.rows().to_vec();
+        match action {
+            Some(0) => self.menu_export_har(rows),
+            Some(1) => self.add_to_access_check(&rows),
+            Some(2) => self.add_to_active_check(&rows),
+            _ => {}
+        }
+    }
+
     pub(super) fn filter_bar(&mut self, ui: &mut egui::Ui) {
         let mut f = self.history.filter.clone();
         let form = &mut self.history.filter_form;
@@ -130,7 +206,7 @@ impl PxApp {
             ui.toggle_value(&mut form.expanded, label)
                 .on_hover_text("ヘッダ・Body の検索、メソッド・長さ・所要時間・メモ・色で絞り込みます");
             ui.separator();
-            if ui.button("リセット").on_hover_text("すべて表示").clicked() {
+            if ui.button("絞り込みを解除").on_hover_text("検索と詳細条件を解除します。記録した通信は削除しません").clicked() {
                 f = Filter::default();
                 form.clear();
             }

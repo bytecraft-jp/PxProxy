@@ -19,6 +19,7 @@ pub const SETTINGS_FILE: &str = "settings.toml";
 /// Repeater のタブ。中身は利用側が決める。
 pub const REPEATER_FILE: &str = "repeater.json";
 /// Intruder の設定と送信結果。中身は利用側が決める。
+const INTRUDER_HISTORY: &str = "intruder-history";
 pub const INTRUDER_FILE: &str = "intruder.json";
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -102,6 +103,10 @@ impl Project {
 
     pub fn repeater_path(&self) -> PathBuf {
         self.dir.join(REPEATER_FILE)
+    }
+
+    pub fn intruder_history_dir(&self) -> PathBuf {
+        self.dir.join(INTRUDER_HISTORY)
     }
 
     pub fn intruder_path(&self) -> PathBuf {
@@ -230,6 +235,16 @@ fn write_zip(dir: &Path, snapshot: &Path, dest: &Path, progress: Progress<'_>) -
     for name in [SETTINGS_FILE, REPEATER_FILE, INTRUDER_FILE] {
         if dir.join(name).exists() {
             push(name.into(), dir.join(name), true)?;
+        }
+    }
+    let history = dir.join(INTRUDER_HISTORY);
+    if history.is_dir() && !history.is_symlink() {
+        for entry in fs::read_dir(history)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_file() && path.extension().is_some_and(|e| e == "json") {
+                push(format!("{INTRUDER_HISTORY}/{}", entry.file_name().to_string_lossy()), path, true)?;
+            }
         }
     }
     push(DB_FILE.into(), snapshot.to_path_buf(), true)?;

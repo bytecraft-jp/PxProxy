@@ -28,15 +28,22 @@ impl PxApp {
         let mut servers = self.settings.mock_servers.clone();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(900.0);
-            ui.heading("ダミーサーバ（仮想 Web サーバ）");
-            ui.label(
-                RichText::new(
-                    "プロキシに届いた通信のうち、ホスト名が一致するものには上流へ接続せず、ここで設定した応答を返します。待受は増やさず、HTTP / HTTPS・ポートを問わず応答します（存在しないドメインでも使えます）。\
-                     パスはクエリを除いた完全一致（* と ? のワイルドカード可）で、上から順に調べます。一致するパスが無ければ 404、パスはあってもメソッドが違えば 405 を返します。\
-                     Intercept の対象外で、Repeater からの送信にも同じ応答を返します。",
-                )
-                .weak(),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("ダミーサーバ");
+                ui.separator();
+                ui.strong(format!("有効 {} / 登録 {} 件", servers.iter().filter(|s| s.enabled).count(), servers.len()));
+            });
+            ui.label("ホストが一致すると、接続先の代わりにこのアプリが応答します。設定は案件に自動保存されます。");
+            egui::CollapsingHeader::new("どの通信に応答するか").show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "プロキシに届いた通信のうち、ホスト名が一致するものには上流へ接続せず、ここで設定した応答を返します。待受は増やさず、HTTP / HTTPS・ポートを問わず応答します（存在しないドメインでも使えます）。\
+                         パスはクエリを除いた完全一致（* と ? のワイルドカード可）で、上から順に調べます。一致するパスが無ければ 404、パスはあってもメソッドが違えば 405 を返します。\
+                         Intercept の対象外で、Repeater からの送信にも同じ応答を返します。",
+                    )
+                    .weak(),
+                );
+            });
             egui::CollapsingHeader::new("プレースホルダ（応答にリクエストの内容を埋め込む）").show(ui, |ui| {
                 ui.label(
                     RichText::new(

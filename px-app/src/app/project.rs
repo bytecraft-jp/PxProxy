@@ -175,16 +175,16 @@ impl PxApp {
 
     pub(super) fn welcome_screen(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.15);
+            ui.add_space((ui.clip_rect().height() * 0.09).min(64.0));
             ui.heading(RichText::new("pxproxy").size(28.0));
             ui.add_space(6.0);
-            ui.label(RichText::new("案件を作成または開くと、プロキシを開始できます").weak());
+            ui.label(RichText::new("通信ログと設定は案件ごとに保存されます。作業する案件を選んでください。").weak());
             ui.add_space(20.0);
-            let size = egui::vec2(220.0, 36.0);
-            if ui.add(egui::Button::new("＋ 新規案件を作成").min_size(size)).clicked() {
+            let size = egui::vec2(280.0, 38.0);
+            if ui.add(egui::Button::new(RichText::new("＋ 新規案件を作成").strong()).fill(ui.visuals().selection.bg_fill).min_size(size)).clicked() {
                 self.new_project_form = Some(NewProjectForm::new());
             }
-            if ui.add(egui::Button::new("案件を開く…").min_size(size)).clicked() {
+            if ui.add(egui::Button::new("保存済みの案件フォルダを開く…").min_size(size)).clicked() {
                 self.menu_open_project();
             }
             if ui.add_enabled(!self.task_running(), egui::Button::new("zip からインポート…").min_size(size)).clicked() {
@@ -211,7 +211,7 @@ impl PxApp {
                     open = Some(p.clone());
                 }
                 resp.context_menu(|ui| {
-                    if ui.button("一覧から削除").clicked() {
+                    if ui.button("履歴から外す（案件は残す）").clicked() {
                         remove = Some(p.clone());
                     }
                 });

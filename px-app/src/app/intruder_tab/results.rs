@@ -14,7 +14,7 @@ impl IntruderState {
             return;
         }
         let query = self.filter.to_lowercase();
-        let rows = &self.data.results;
+        let rows = &self.history.view.as_ref().unwrap_or(&self.data).results;
         self.order = (0..rows.len())
             .filter(|&i| {
                 let result = &rows[i];
@@ -78,6 +78,7 @@ impl PxApp {
     pub(super) fn intruder_results(&mut self, ui: &mut egui::Ui) {
         let intruder = &mut self.intruder;
         intruder.refresh_result_order();
+        let displayed = intruder.history.view.as_ref().unwrap_or(&intruder.data);
         let mut copy = false;
         let mut har = false;
         let mut clicked = None;
@@ -98,7 +99,7 @@ impl PxApp {
             copy = ui.button("表をコピー").clicked();
             har = ui.button("HAR に保存…").clicked();
         });
-        if let Some(b) = &intruder.data.baseline {
+        if let Some(b) = &displayed.baseline {
             ui.horizontal(|ui| {
                 let status = b.status.map_or("ERR".into(), |s| s.to_string());
                 let label = format!("基準（元のリクエスト）: {status}  {} bytes  {:.1} ms", b.response_len, b.duration_us as f64 / 1000.0);
@@ -113,7 +114,7 @@ impl PxApp {
         if copy {
             let mut text = "#\tPayload\tStatus\tLength\tms\t要確認\t基準との一致\t反射\t判定\tError\n".to_string();
             for &index in &intruder.order {
-                let result = &intruder.data.results[index];
+                let result = &displayed.results[index];
                 let analysis = result.analysis.clone().unwrap_or_default();
                 let clean = |s: String| s.replace('\t', "\\t").replace('\r', "\\r").replace('\n', "\\n");
                 text.push_str(&format!(
@@ -180,7 +181,7 @@ impl PxApp {
             })
             .body(|body| {
                 body.rows(row_h, intruder.order.len(), |mut row| {
-                    let result = &intruder.data.results[intruder.order[row.index()]];
+                    let result = &displayed.results[intruder.order[row.index()]];
                     row.set_selected(intruder.selected_number == Some(result.number));
                     let analysis = result.analysis.as_ref();
                     row.col(|ui| {
@@ -269,7 +270,8 @@ impl PxApp {
             self.select_flow(id);
         }
         if har {
-            let ids = self.intruder.order.iter().filter_map(|&n| self.intruder.data.results[n].flow_id).collect();
+            let rows = &self.intruder.history.view.as_ref().unwrap_or(&self.intruder.data).results;
+            let ids = self.intruder.order.iter().filter_map(|&n| rows[n].flow_id).collect();
             self.menu_export_har(ids);
         }
     }

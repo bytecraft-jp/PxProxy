@@ -62,6 +62,10 @@ impl EndpointsState {
         *self = Self::default();
     }
 
+    pub(super) fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
     fn rows(&mut self) -> &[EndpointKey] {
         if self.rows.is_none() {
             let needle = self.filter.to_lowercase();
@@ -164,7 +168,7 @@ impl PxApp {
         let e = &mut self.endpoints;
         let mut reset = false;
         let filter_before = e.filter.clone();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(egui::TextEdit::singleline(&mut e.filter).hint_text("🔍 ホスト / パス").desired_width(220.0));
             ui.separator();
             reset |= ui
@@ -177,12 +181,7 @@ impl PxApp {
                 .changed();
             ui.separator();
             ui.label(RichText::new(format!("{} エンドポイント", e.agg.groups.len())).weak());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("表をコピー").on_hover_text("表示中の行をタブ区切りでコピー（表計算ソフトに貼り付けられます）").clicked() {
-                    let rows = e.rows().to_vec();
-                    ui.ctx().copy_text(to_tsv(&rows, &e.agg));
-                }
-            });
+
         });
         ui.label(
             RichText::new("パスの数字・UUID・長い 16 進や英数字の並びは {id} などにまとめます。見出しをクリックすると並べ替えます。")
@@ -209,6 +208,15 @@ impl PxApp {
         let mut clicked = None;
         let mut sort_by = None;
         let rows = e.rows().to_vec();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("表示 {} 行 / 全 {} 行", rows.len(), e.agg.groups.len()));
+            if ui.add_enabled(!rows.is_empty(), egui::Button::new("表示中の行をコピー"))
+                .on_hover_text("表計算ソフトに貼り付けられるタブ区切り形式でコピーします").clicked()
+            {
+                ui.ctx().copy_text(to_tsv(&rows, &e.agg));
+                self.status_message = format!("集計表の {} 行をコピーしました", rows.len());
+            }
+        });
         let (agg, selected, sort, desc) = (&e.agg, &e.selected, e.sort, e.desc);
         egui::ScrollArea::horizontal().id_salt("endpoints_h").auto_shrink(false).show(ui, |ui| {
             let mut table = TableBuilder::new(ui)

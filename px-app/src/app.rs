@@ -3,6 +3,7 @@ mod active_check_tab;
 mod codec_window;
 mod comparer_tab;
 mod analysis;
+mod check_targets;
 mod structure;
 mod copy_save;
 mod detail;
@@ -84,9 +85,14 @@ impl Tab {
         matches!(self, Self::History | Self::SiteMap)
     }
 
+    /// 「ログ」の中の表示（同じ絞り込み条件の下で切り替える）
+    fn is_log(self) -> bool {
+        matches!(self, Self::History | Self::SiteMap | Self::Analysis)
+    }
+
     /// 詳細ペインを出すタブ
     fn has_detail(self) -> bool {
-        matches!(self, Self::History | Self::SiteMap | Self::Findings | Self::Endpoints | Self::AccessCheck | Self::ActiveCheck)
+        matches!(self, Self::History | Self::SiteMap | Self::Findings | Self::Endpoints)
     }
 }
 
@@ -121,6 +127,8 @@ pub struct PxApp {
     background_task: Option<BackgroundTask>,
 
     tab: Tab,
+    /// 「ログ」で最後に開いていた表示（タブバーの「ログ」で戻る先）
+    log_view: Tab,
     settings: ProjectSettings,
     settings_error: Option<String>,
     /// Intercept の停止中キューと編集中の内容
@@ -141,6 +149,12 @@ pub struct PxApp {
 }
 
 impl PxApp {
+    fn shows_flow_detail(&self) -> bool {
+        self.tab.has_detail() && self.detail.is_some()
+            || self.tab == Tab::AccessCheck && self.access_check.has_selection()
+            || self.tab == Tab::ActiveCheck && self.active_check.has_selection()
+    }
+
     pub fn new(egui_ctx: egui::Context, opts: crate::launch_options::LaunchOptions) -> Result<Self, DynError> {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("px-net").build()?;
         let ca = Arc::new(CertAuthority::load_or_create(CertAuthority::default_dir())?);
@@ -170,6 +184,7 @@ impl PxApp {
             params_panel: ParamsPanel::default(),
             background_task: None,
             tab: Tab::History,
+            log_view: Tab::History,
             settings: ProjectSettings::default(),
             settings_error: None,
             intercept: InterceptState::default(),
@@ -240,6 +255,9 @@ impl PxApp {
 impl eframe::App for PxApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.tab.is_log() {
+            self.log_view = self.tab;
+        }
         self.refresh_history();
         self.refresh_held();
         self.poll_task();
@@ -254,14 +272,14 @@ impl eframe::App for PxApp {
         if self.tab == Tab::Endpoints {
             self.refresh_endpoints(&ctx);
         }
-        if self.tab.has_detail()
+        if self.shows_flow_detail()
             && self.new_project_form.is_none()
             && let Some(id) = self.selected_flow_id
             && ctx.input_mut(|i| i.consume_shortcut(&repeater_tab::SEND_TO_REPEATER_KEY))
         {
             self.send_to_repeater(id);
         }
-        if self.tab.has_detail()
+        if self.shows_flow_detail()
             && self.detail.is_some()
             && self.new_project_form.is_none()
             && ctx.input_mut(|i| i.consume_shortcut(&detail::SEARCH_KEY))
@@ -272,13 +290,16 @@ impl eframe::App for PxApp {
         egui::Panel::top("top").show(ui, |ui| {
             self.menu_bar(ui);
             ui.add_space(2.0);
-            self.toolbar(ui);
             if self.project.is_some() {
-                ui.add_space(4.0);
+                self.toolbar(ui);
+                ui.add_space(3.0);
+                ui.separator();
+                ui.add_space(3.0);
                 self.tab_bar(ui);
-                if self.tab.has_list() {
-                    ui.add_space(2.0);
-                    self.filter_bar(ui);
+                if self.tab.is_log() {
+                    // 絞り込み条件を先に置き、その下で表示（一覧・サイトマップ・通信分析）を切り替える
+                    ui.separator();
+                    self.log_header(ui);
                 }
             }
             ui.add_space(2.0);
@@ -302,14 +323,15 @@ impl eframe::App for PxApp {
                 }
                 _ => {}
             }
-            if self.tab.has_detail() || self.tab == Tab::Intruder && self.intruder.show_results() {
+            if self.shows_flow_detail()
+                || self.tab == Tab::Intruder && self.intruder.show_results() {
                 egui::Panel::bottom("detail")
                     .resizable(true)
                     .default_size(360.0)
                     .min_size(120.0)
                     .show(ui, |ui| self.detail_pane(ui));
             }
-            if self.tab == Tab::Endpoints {
+            if self.tab == Tab::Endpoints && self.endpoints.has_selection() {
                 egui::Panel::bottom("endpoint_flows")
                     .resizable(true)
                     .default_size(220.0)
@@ -319,6 +341,24 @@ impl eframe::App for PxApp {
             match self.tab {
                 Tab::History | Tab::SiteMap => {
                     egui::CentralPanel::default_margins().show(ui, |ui| {
+                        self.list_header(ui);
+                        ui.separator();
+                        if self.history.rows().is_empty() {
+                            ui.add_space(16.0);
+                            ui.vertical_centered(|ui| {
+                                if self.history.scanning {
+                                    ui.spinner();
+                                    ui.label("記録済みの通信を検索中です");
+                                } else if self.history.total == 0 {
+                                    ui.heading("通信はまだ記録されていません");
+                                    ui.label("この案件で記録した通信や、HAR から読み込んだ通信がここに並びます。");
+                                } else {
+                                    ui.heading("条件に一致する通信がありません");
+                                    ui.label("記録した通信は消えていません。");
+                                }
+                            });
+                            return;
+                        }
                         // 列の合計が画面より広いときは横にスクロールする（縦はテーブル自身がスクロールする）
                         egui::ScrollArea::horizontal()
                             .id_salt("history_h")
@@ -361,7 +401,9 @@ impl eframe::App for PxApp {
                 }
             }
         } else {
-            egui::CentralPanel::default_margins().show(ui, |ui| self.welcome_screen(ui));
+            egui::CentralPanel::default_margins().show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.welcome_screen(ui));
+            });
         }
         self.new_project_window(&ctx);
         self.codec_window(&ctx);

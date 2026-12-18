@@ -3,10 +3,9 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use px_store::{Filter, Reader, Scan};
+use px_store::{Reader, Scan};
 
-use super::site_map_tab::SiteView;
-use super::{PxApp, Tab};
+use super::PxApp;
 
 const SEARCH_SLICE: Duration = Duration::from_millis(50);
 
@@ -35,6 +34,7 @@ impl HistorySearch {
 
 impl PxApp {
     pub(super) fn reset_history_search(&mut self) {
+        self.history.generation += 1;
         self.history.ids.clear();
         self.history.cache.clear();
         self.history.last_id = 0;
@@ -47,34 +47,17 @@ impl PxApp {
         self.egui_ctx.request_repaint();
     }
 
-    /// 一覧に適用する条件。サイトマップではツリーで選んだノードで絞る。
-    fn effective_filter(&self) -> Filter {
-        let mut f = self.history.filter.clone();
-        if self.tab == Tab::SiteMap {
-            match self.site_map.view {
-                SiteView::Path => f.site = self.site_map.selected.clone(),
-                SiteView::Screen => f.ids = self.site_map.screens.selected_ids(),
-            }
-        }
-        f
-    }
-
     pub(super) fn refresh_history(&mut self) {
-        let wanted = self.effective_filter();
+        // サイトマップのツリーの選択は、絞り込み結果を手元で絞る（`sync_site_map`）。検索はやり直さない
+        let wanted = self.history.filter.clone();
         // 正規表現の誤りなどで使えない条件は適用しない（フィルタバーに理由を出す）
         if wanted != self.history.applied && self.history.filter_form.error(&wanted).is_none() {
             self.history.applied = wanted;
             self.reset_history_search();
         }
         self.apply_store_changes();
-        if self.tab == Tab::SiteMap
-            && self.site_map.needs_update
-            && let Some(reader) = &self.reader
-            && let Err(e) = self.site_map.update(reader)
-        {
-            self.status_message = format!("サイトマップの読み込みエラー: {e}");
-        }
         self.poll_history_search();
+        self.sync_site_map();
     }
 
     fn apply_store_changes(&mut self) {

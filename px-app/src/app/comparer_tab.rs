@@ -7,7 +7,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, Layout, RichText};
 use egui_extras::{Column, TableBuilder};
 
-use super::PxApp;
+use super::{PxApp, Tab};
 use super::split_pane::Split;
 use crate::diff::{self, Diff, Line};
 use crate::message_view::{self, RenderedMessage};
@@ -155,7 +155,7 @@ impl PxApp {
 
     pub(super) fn comparer_tab(&mut self, ui: &mut egui::Ui) {
         let c = &mut self.comparer;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(c.len() == 2, egui::Button::new("⇄ 入れ替え")).clicked() {
                 c.slots.swap(0, 1);
                 c.diff = None;
@@ -197,11 +197,14 @@ impl PxApp {
             if let Some(i) = remove {
                 c.slots[i] = None;
             }
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("ログ・サイトマップ・検出の一覧で右クリック →「データ比較に追加」で、比べる通信を 2 件選んでください")
-                        .weak(),
-                )
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.strong(if c.len() == 0 { "比較する通信を 2 件選んでください" } else { "あと 1 件で比較できます" });
+                ui.label("ログ・サイトマップ・検出の一覧で行を右クリックし、「データ比較に追加」を選びます。");
+                if ui.button("ログ一覧へ").clicked() {
+                    self.tab = Tab::History;
+                    self.text_selection = None;
+                }
             });
             return;
         };

@@ -160,6 +160,15 @@ impl PxApp {
         }
     }
 
+    /// 記録したすべての通信を HAR に書き出す。
+    pub(super) fn menu_export_har_all(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        match reader.scan_after(0, &px_store::Filter::default(), None) {
+            Ok(scan) => self.menu_export_har(scan.ids),
+            Err(e) => self.status_message = format!("読み込みエラー: {e}"),
+        }
+    }
+
     /// HAR の通信を開いている案件に取り込む。
     pub(super) fn menu_import_har(&mut self) {
         if self.task_running() {

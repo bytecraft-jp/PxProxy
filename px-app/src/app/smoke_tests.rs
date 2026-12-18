@@ -112,6 +112,42 @@ fn every_tab_renders_recorded_traffic() {
     for label in ["ログ", "インターセプト", "再送信", "連続送信", "データ比較"] {
         assert!(has_label(&h, label), "{label}");
     }
+    assert!(has_label(&h, "待受停止中"));
+    for label in ["停止中も利用可", "停止中も送信可", "待受連動"] {
+        assert!(!has_label(&h, label), "{label}");
+    }
+    for width in [800., 1280., 1400.] {
+        h.set_size(egui::vec2(width, 900.));
+        h.run_steps(3);
+        let controls = h.get_by_label("▶ プロキシ開始").rect();
+        let mut previous: Option<egui::Rect> = None;
+        for name in ["ログ", "インターセプト", "再送信", "連続送信",
+            "検出", "権限チェック", "能動チェック", "集計", "データ比較",
+            "診断対象 / ルール", "ダミーサーバ"] {
+            let tab = h.get_by_label(name).rect();
+            if let Some(prev) = previous {
+                assert!(tab.top() >= prev.bottom() || tab.left() >= prev.right(), "{name} {tab:?} at {width}");
+            }
+            previous = Some(tab);
+            assert!(tab.top() > controls.bottom() && tab.right() <= width, "{name} {tab:?} at {width}");
+        }
+    }
+    h.get_by_label("インターセプト").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "新しい接続は受け付けません"));
+    h.state_mut().listen_addr = "127.0.0.1:0".into();
+    h.get_by_label("▶ プロキシ開始").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "● 待受中"));
+    assert!(!has_label(&h, "新しい接続は受け付けません"));
+    h.get_by_label("■ プロキシ停止").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "待受停止中"));
+    h.get_by_label("再送信").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "待受停止中でも送信は可能"));
+    h.get_by_label("ログ").click();
+    h.run_steps(3);
     assert!(has_label(&h, "10-08"), "時刻の列");
     assert!(has_label(&h, "TLS パススルー") && has_label(&h, "一部のみ記録"), "備考");
 
@@ -136,35 +172,66 @@ fn every_tab_renders_recorded_traffic() {
     assert!(has_label(&h, "WebSocket (2)"), "WebSocket のメッセージ");
     assert!(has_label(&h, "メッセージ 2 / 2 件"));
 
-    // サイトマップ: ノードを選ぶとその配下だけになる
+    // サイトマップ: 「ログ」の中の表示。絞り込み条件の下にあり、ツリーも条件に一致する通信から作る
     h.get_by_label("サイトマップ").click();
     h.run_steps(3);
     assert_eq!(h.state().tab, Tab::SiteMap);
     assert!(has_label(&h, "https://example.com  (2)"));
+    let tree_top = h.get_by_label("https://example.com  (2)").rect().top();
+    let filter_bottom = h.get_by_label("静的ファイルを隠す").rect().bottom();
+    assert!(filter_bottom < tree_top, "絞り込みはツリーと一覧の上にある: {filter_bottom} < {tree_top}");
+    h.state_mut().history.filter.text = "files.example".into();
+    h.run_steps(3);
+    wait_until(&mut h, |a| !a.history.scanning);
+    h.run_steps(3);
+    assert!(!has_label(&h, "https://example.com  (2)"), "条件に一致しないホストはツリーから消える");
+    assert!(has_label(&h, "https://files.example.com  (1)"));
+    h.state_mut().history.filter.text.clear();
+    h.run_steps(3);
+    wait_until(&mut h, |a| !a.history.scanning);
+    h.run_steps(3);
+    assert!(has_label(&h, "https://example.com  (2)"));
+    h.get_by_label("すべて閉じる").click();
+    h.run_steps(3);
+    assert!(!has_label(&h, "a/  (2)") && !has_label(&h, "a  (2)"), "ホストを閉じると配下は見えない");
+    h.get_by_label("すべて開く").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "https://example.com  (2)"));
+    // ノードを選ぶと、一覧だけがその配下になる（条件の結果は変わらない）
     h.state_mut().site_map.selected =
         Some(SiteFilter { scheme: "https".into(), host: "example.com".into(), port: 443, path: "/a".into() });
     h.run_steps(3);
-    wait_until(&mut h, |a| !a.history.scanning);
-    assert_eq!(h.state().history.ids, [1, 2]);
+    assert_eq!(h.state().history.rows(), [1, 2]);
+    assert_eq!(h.state().history.ids.len(), 5);
+    assert!(has_label(&h, "ツリーで選んだ example.com/a") && has_label(&h, "一覧の 2 件を"));
     // 「画面」に切り替えると HTML の画面のツリーになり、パスのノードの絞り込みは外れる
     h.get_by_label("画面").click();
     h.run_steps(3);
     assert_eq!(h.state().site_map.view, SiteView::Screen);
     assert!(has_label(&h, "GET /a/b"), "HTML の画面");
-    wait_until(&mut h, |a| !a.history.scanning);
-    assert_eq!(h.state().history.ids.len(), 5);
+    assert_eq!(h.state().history.rows().len(), 5);
     h.get_by_label("パス").click();
     h.run_steps(3);
-    wait_until(&mut h, |a| !a.history.scanning);
-    assert_eq!(h.state().history.ids, [1, 2]);
-    // History に戻るとノードの絞り込みは外れる
-    h.state_mut().tab = Tab::History;
+    assert_eq!(h.state().history.rows(), [1, 2]);
+    // 一覧に戻るとノードの絞り込みは外れる
+    h.get_by_label("一覧").click();
     h.run_steps(2);
-    wait_until(&mut h, |a| !a.history.scanning);
-    assert_eq!(h.state().history.ids.len(), 5);
+    assert_eq!(h.state().tab, Tab::History);
+    assert_eq!(h.state().history.rows().len(), 5);
 
     // Comparer
+    h.state_mut().tab = Tab::Comparer;
+    h.run_steps(3);
+    assert!(has_label(&h, "比較する通信を 2 件"));
+    h.get_by_label("ログ一覧へ").click();
+    h.run_steps(3);
+    assert_eq!(h.state().tab, Tab::History);
+    assert!(has_label(&h, "条件に一致 5 件") && has_label(&h, "記録 全 5 件"));
+    assert!(has_label(&h, "一覧の 5 件を") && has_label(&h, "HAR に保存…"), "一覧の行への操作は一覧の上に置く");
     h.state_mut().send_to_comparer(1);
+    h.state_mut().tab = Tab::Comparer;
+    h.run_steps(3);
+    assert!(has_label(&h, "あと 1 件で比較"));
     h.state_mut().send_to_comparer(2);
     h.state_mut().tab = Tab::Comparer;
     h.run_steps(3);
@@ -247,6 +314,7 @@ fn every_tab_renders_recorded_traffic() {
     h.state_mut().tab = Tab::Endpoints;
     h.run_steps(3);
     assert!(has_label(&h, "4 エンドポイント"));
+    assert!(has_label(&h, "表示 4 行 / 全 4 行"));
     assert!(has_label(&h, "網羅状況"));
     assert!(has_label(&h, "/a/c") && has_label(&h, "/big.bin"));
 
@@ -254,6 +322,8 @@ fn every_tab_renders_recorded_traffic() {
     h.state_mut().tab = Tab::Analysis;
     h.run_steps(3);
     assert!(has_label(&h, "横断検索"));
+    assert!(has_label(&h, "▶ 条件に一致する 5 件を分析"));
+    assert!(has_label(&h, "静的ファイルを隠す"), "通信分析は「ログ」の中にあり、絞り込み条件の下に出る");
     h.get_by_label("通信の構造").click();
     h.run_steps(3);
     h.get_by_label("JSON ツリー").click();
@@ -265,6 +335,15 @@ fn every_tab_renders_recorded_traffic() {
     h.run_steps(2);
     assert!(has_label(&h, "上流プロキシを使う"));
     assert!(has_label(&h, "記録する Body の上限"));
+    h.get_by_label("記録容量").click();
+    h.run_steps(30);
+    assert!(h.get_by_label("記録する Body の上限").rect().bottom() <= 900.);
+    let original = h.state().settings.clone();
+    h.get_by_label("このタブの設定を初期化…").click();
+    h.run_steps(3);
+    h.get_by_label("キャンセル").click();
+    h.run_steps(3);
+    assert_eq!(h.state().settings, original);
     h.state_mut().use_for_session(2, super::session_settings::SessionUse::Login);
     let mut settings = h.state().settings.clone();
     assert_eq!((settings.session.login.len(), settings.session.hosts.as_str()), (1, "example.com"));
@@ -411,15 +490,41 @@ fn every_tab_renders_recorded_traffic() {
     h.run_steps(3);
     assert!(!h.state().intruder.running(), "案件を開き直しても自動で再送しない");
     assert!(has_label(&h, "1: one | 2: a"), "保存した結果が復元される");
+    h.get_by_label("▶ 開始").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "新しい連続送信を開始しますか？"));
+    h.get_by_label("キャンセル").click();
+    h.run_steps(3);
+    assert!(!h.state().intruder.running());
+    assert!(has_label(&h, "1: one | 2: a"));
+    assert_eq!(h.state().history.total, 4);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(), saved);
     h.state_mut().send_to_intruder(id);
     h.run_steps(3);
     assert!(has_label(&h, "置換位置: 2"), "ログの Query / form の値を自動で囲む");
 
     // 権限チェック: 診断対象を決めるまで始められず、更新系は許可するまで送らない
-    h.state_mut().add_to_access_check(&[id, id]);
     h.state_mut().tab = Tab::AccessCheck;
+    h.set_size(egui::vec2(800., 500.));
     h.run_steps(3);
-    assert!(has_label(&h, "通信 1 件 × 利用者 1 人") && has_label(&h, "診断対象に含めるホストを設定してください"));
+    assert!(!h.state().shows_flow_detail());
+    assert!(has_label(&h, "本人だけが読める請求書"));
+    assert!(has_label(&h, "このチェックは不要"));
+    assert!(has_label(&h, "事前に通信ログが必要"));
+    assert!(has_label(&h, "ログにない画面や操作は確認できません"));
+    assert!(has_label(&h, "① 調べる通信を登録 → ② 比べる利用者を設定"));
+    h.set_size(egui::vec2(1400., 900.));
+    h.run_steps(3);
+    assert!(has_label(&h, "まだ登録がありません"));
+    assert!(has_label(&h, "「ログ」を開いて追加する"));
+    assert!(!has_label(&h, "静的ファイルを隠す"), "チェックの画面はログの絞り込み条件を使わない");
+    assert!(has_label(&h, "① で調べる通信を登録してください"));
+    assert!(has_label(&h, "実際に送り直します") && has_label(&h, "まだ比較していません"));
+    h.state_mut().add_to_access_check(&[id, id]);
+    h.run_steps(3);
+    assert!(has_label(&h, "登録 1 件") && has_label(&h, &format!("#{id}  ")));
+    assert!(has_label(&h, "通信 1 件 × 利用者 1 人") && has_label(&h, "送信先にしてよいホストが未設定です"));
+    assert!(!has_label(&h, "① で調べる通信を登録してください"));
     let mut settings = h.state().proxy_ctx.settings().source.clone();
     settings.scope.include.push(px_proxy::ScopeRule { host: "intruder.test".into(), ..Default::default() });
     settings.access_check.interval_ms = 0;
@@ -435,27 +540,54 @@ fn every_tab_renders_recorded_traffic() {
     wait_until(&mut h, |a| !a.access_check.running() && a.access_check.verdicts() == [Verdict::Same]);
     h.run_steps(3);
     assert!(has_label(&h, "200 → 200") && has_label(&h, "100%"));
+    assert!(has_label(&h, "要確認 1") && has_label(&h, "同じ応答 1"), "判定ごとの件数のボタン");
+    assert!(has_label(&h, "件数は確認済みの画面数ではありません"));
     wait_until(&mut h, |a| a.history.total == 6);
     h.get_by_label("200 → 200").click();
     h.run_steps(3);
+    assert!(h.state().shows_flow_detail());
     let sent = h.state().selected_flow_id.unwrap();
     assert_eq!(h.state().reader.as_ref().unwrap().detail(sent).unwrap().unwrap().summary.source, FlowSource::AccessCheck);
 
     // 能動チェック: 更新系は許可するまで送らず、許可すると同時に送り、どれも成功したら要確認にする
+    h.state_mut().tab = Tab::ActiveCheck;
+    h.set_size(egui::vec2(800., 500.));
+    h.run_steps(3);
+    for text in ["ログをもとに新しい通信", "追加の送信は不要", "事前に通信ログが必要", "全画面を自動で巡回"] {
+        let label = h.get_by_label_contains(text);
+        assert!(label.rect().bottom() <= 500., "{text}");
+    }
+    h.set_size(egui::vec2(1400., 900.));
     h.state_mut().add_to_active_check(&[id]);
     h.state_mut().active_check.use_race(2, false);
-    h.state_mut().tab = Tab::ActiveCheck;
     h.run_steps(3);
-    assert!(has_label(&h, "能動チェック"));
-    h.get_by_label("▶ 開始").click();
+    assert!(has_label(&h, "登録 1 件"));
+    assert!(has_label(&h, "未実行"));
+    assert!(has_label(&h, "1 回だけのはずの処理が重複して成功しないか"), "選んだ種類で何をするかを書く");
+    assert!(has_label(&h, "記録された通信は「ログ」に残ります"));
+    h.get_by_label("送信内容を確認…").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "実際に通信を送信しますか？"));
+    assert!(has_label(&h, "送信せずに戻れます"));
+    h.get_by_label("キャンセル").click();
+    h.run_steps(3);
+    assert!(!h.state().active_check.running());
+    assert!(h.state().active_check.findings().is_empty());
+    h.get_by_label("送信内容を確認…").click();
+    h.run_steps(3);
+    h.get_by_label("送信を開始する").click();
     wait_until(&mut h, |a| !a.active_check.running() && !a.active_check.findings().is_empty());
     assert_eq!(h.state().active_check.findings(), [ActiveFinding::Skipped]);
     h.state_mut().active_check.use_race(2, true);
     h.run_steps(2);
-    h.get_by_label("▶ 開始").click();
+    h.get_by_label("送信内容を確認…").click();
+    h.run_steps(3);
+    h.get_by_label("送信を開始する").click();
     wait_until(&mut h, |a| !a.active_check.running() && a.active_check.findings() == [ActiveFinding::Interesting]);
     h.run_steps(3);
     assert!(has_label(&h, "2/2 件が 2xx。重複して成功していないか確認してください"));
+    assert!(has_label(&h, "サイト全体の安全性は判断できません"));
+    assert!(has_label(&h, "要確認 1"));
     wait_until(&mut h, |a| a.history.total == 8);
     h.get_by_label("2/2 件が 2xx。重複して成功していないか確認してください").click();
     h.run_steps(3);

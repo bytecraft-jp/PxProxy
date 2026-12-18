@@ -1,6 +1,7 @@
 //! Intruder: 置換位置、ペイロード、送信設定と結果。案件ごとに intruder.json へ保存する。
 
 mod editor;
+mod history;
 mod results;
 
 use std::sync::mpsc::{Receiver, channel};
@@ -139,6 +140,7 @@ struct SavedIntruder {
     config: IntruderConfig,
     /// 元のリクエストの結果（番号 0）
     baseline: Option<AttackResult>,
+    recovered: bool,
     results: Vec<AttackResult>,
     total: usize,
     /// 実行中に終了した場合も、再起動後は再送しない。
@@ -192,6 +194,8 @@ struct RunningBatch {
 #[derive(Default)]
 pub(super) struct IntruderState {
     data: SavedIntruder,
+    history: history::History,
+    confirm_start: bool,
     section: IntruderSection,
     selected_set: usize,
     running: Option<RunningBatch>,
@@ -257,7 +261,8 @@ impl PxApp {
     }
 
     fn start_intruder(&mut self) {
-        if self.intruder.running() || self.project.is_none() {
+        let Some(project) = &self.project else { return };
+        if self.intruder.running() {
             return;
         }
         let plan = match self.intruder.data.config.plan() {
@@ -267,10 +272,17 @@ impl PxApp {
                 return;
             }
         };
+        let dir = project.intruder_history_dir();
+        if let Err(e) = self.intruder.preserve_results(&dir) {
+            self.intruder.error = Some(format!("前回の結果を保存できないため開始しませんでした。{e}"));
+            return;
+        }
         self.proxy_ctx.allow_relogin();
         let intruder = &mut self.intruder;
         intruder.data.total = plan.total();
         intruder.data.results.clear();
+        intruder.data.recovered = false;
+        intruder.saved = None;
         intruder.data.baseline = None;
         intruder.data.interrupted = true;
         intruder.order_dirty = true;
@@ -294,7 +306,7 @@ impl PxApp {
             result
         });
         intruder.running = Some(RunningBatch { cancel, results, handle });
-        // 前回の結果を消したことと、実行中（interrupted）であることを残しておく
+        // 前回分は履歴に保存済み。今回の中断状態を別に保存する。
         self.save_intruder(true);
         self.forget_detail_images();
         self.detail = None;
@@ -356,6 +368,10 @@ impl PxApp {
 
     pub(super) fn load_intruder(&mut self) {
         let Some(project) = &self.project else { return };
+        self.intruder.history = history::History::default();
+        if let Err(e) = self.intruder.history.refresh(&project.intruder_history_dir()) {
+            self.intruder.error = Some(format!("履歴を読み込めませんでした。{e}"));
+        }
         match std::fs::read_to_string(project.intruder_path()) {
             Ok(text) => match serde_json::from_str::<SavedIntruder>(&text) {
                 Ok(mut data) => {
@@ -405,6 +421,7 @@ impl PxApp {
 
     pub(super) fn intruder_tab(&mut self, ui: &mut egui::Ui) {
         let mut start = false;
+        let history_dir = self.project.as_ref().map(|p| p.intruder_history_dir());
         let intruder = &mut self.intruder;
         let running = intruder.running();
         if self.proxy_ctx.relogin_stopped() {
@@ -421,10 +438,18 @@ impl PxApp {
                 if ui.add_enabled(!*run.cancel.borrow(), egui::Button::new("■ 中止")).clicked() {
                     let _ = run.cancel.send(true);
                 }
-            } else {
-                start = ui.button("▶ 開始").clicked();
+            } else if ui.add_enabled(!intruder.show_results() || intruder.history.view.is_none(), egui::Button::new("▶ 開始"))
+                .on_hover_text("実際に通信が発生します。中止しても送信済みの操作は取り消せません。")
+                .on_disabled_hover_text("履歴を表示中です。「現在の結果に戻る」を選んでください")
+                .clicked() {
+                if intruder.data.results.is_empty() && intruder.data.baseline.is_none() {
+                    start = true;
+                } else {
+                    intruder.confirm_start = true;
+                }
             }
             if intruder.data.total > 0 {
+                if intruder.history.view.is_some() { ui.label("現在の実行"); }
                 let state = if running {
                     "送信中"
                 } else if intruder.data.interrupted {
@@ -435,6 +460,23 @@ impl PxApp {
                 ui.label(format!("{state}  {} / {} 件", intruder.data.results.len(), intruder.data.total));
             }
         });
+        if intruder.confirm_start {
+            let modal = egui::Modal::new(egui::Id::new("intruder_confirm_start")).show(ui.ctx(), |ui| {
+                ui.heading("新しい連続送信を開始しますか？");
+                ui.label(format!("現在の結果 {} 件と基準の記録は「実行履歴」に残ります。", intruder.data.results.len()));
+                ui.horizontal(|ui| {
+                    if ui.button("キャンセル").clicked() { intruder.confirm_start = false; }
+                    if ui.button("履歴に保存して開始").clicked() {
+                        intruder.confirm_start = false;
+                        start = true;
+                    }
+                });
+            });
+            if modal.should_close() { intruder.confirm_start = false; }
+        }
+        if intruder.show_results() && let Some(dir) = history_dir {
+            intruder.history_controls(ui, &dir);
+        }
         if let Some(e) = &intruder.error {
             ui.colored_label(RED, e);
         }

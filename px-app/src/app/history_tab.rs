@@ -23,8 +23,12 @@ pub(super) struct HistoryState {
     pub(super) filter_form: FilterForm,
     /// 一覧に適用中の条件（フィルタバー + サイトマップで選んだノード）。`ids` はこの条件の結果
     pub(super) applied: Filter,
-    /// 現在のフィルタに一致する ID（昇順）。行 i は ids[i]。
+    /// 絞り込み条件に一致する ID（昇順）。
     pub(super) ids: Vec<i64>,
+    /// 一覧に出す行を、サイトマップのツリーで選んだ場所でさらに絞ったもの。None なら `ids` をそのまま出す
+    pub(super) narrowed: Option<Vec<i64>>,
+    /// 検索をやり直すたびに増やす（`ids` が作り直されたことを知らせる）
+    pub(super) generation: u64,
     /// この ID まで調べた（次はこれより後を取りに行く）
     pub(super) last_id: i64,
     /// 本文検索の途中（記録済みの通信を調べ終えていない）
@@ -53,6 +57,8 @@ impl Default for HistoryState {
             filter_form: FilterForm::default(),
             applied: Filter::default(),
             ids: Vec::new(),
+            narrowed: None,
+            generation: 0,
             last_id: 0,
             scanning: false,
             search: Default::default(),
@@ -66,6 +72,13 @@ impl Default for HistoryState {
             scroll_to: None,
             note_edit: None,
         }
+    }
+}
+
+impl HistoryState {
+    /// 一覧に出している行（昇順）。行 i は rows()[i]。
+    pub(super) fn rows(&self) -> &[i64] {
+        self.narrowed.as_deref().unwrap_or(&self.ids)
     }
 }
 
@@ -103,7 +116,8 @@ impl PxApp {
             table = table.scroll_to_row(i, None);
         }
 
-        let HistoryState { ids, cache, picked, note_edit, .. } = &mut self.history;
+        let HistoryState { ids, narrowed, cache, picked, note_edit, .. } = &mut self.history;
+        let ids: &[i64] = narrowed.as_deref().unwrap_or(ids);
         let reader = self.reader.as_ref();
         let selected = self.selected_flow_id;
         let shown = ids.len();

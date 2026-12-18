@@ -42,6 +42,22 @@ pub(super) struct FindingsState {
     progress: (i64, i64),
     /// 開いているバージョン一覧の窓
     versions: Option<Vec<VersionRow>>,
+    /// バージョン一覧の絞り込み（ホスト・製品）
+    versions_search: String,
+    /// 左の一覧のまとめ方
+    group_by: GroupBy,
+    /// 左の一覧の絞り込み（ホスト・検出名）
+    search: String,
+}
+
+/// 左の一覧のまとめ方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GroupBy {
+    /// 検出の種類 → ホスト
+    #[default]
+    Check,
+    /// ホスト → 検出の種類
+    Host,
 }
 
 impl FindingsState {
@@ -147,7 +163,7 @@ impl PxApp {
         let mut rescan = false;
         let mut open_versions = false;
         ui.horizontal_wrapped(|ui| {
-            ui.strong("パッシブチェック");
+            ui.strong("記録済みの通信を確認");
             if ui
                 .toggle_value(&mut f.in_scope_only, "診断対象のみ")
                 .on_hover_text("「診断対象 / ルール」タブで設定したホスト・パスの検出だけを表示")
@@ -155,13 +171,18 @@ impl PxApp {
             {
                 f.reload();
             }
-            if ui.button("再スキャン").on_hover_text("記録済みの通信をすべて調べ直します").clicked() {
+            if ui.button("全ログを再確認").on_hover_text("保存済みの通信をすべて調べ直します。サーバーへの再送信はありません").clicked() {
                 rescan = true;
             }
-            if ui.button("バージョン一覧").on_hover_text("ホストごとの製品とバージョンを一覧にします（報告書用の CSV・脆弱性の検索リンク）").clicked() {
-                open_versions = true;
-            }
         });
+        ui.label(RichText::new("記録した通信のヘッダや本文を調べるだけで、通信は送りません。").small().weak());
+        if ui
+            .button(RichText::new("製品とバージョンの一覧を開く").strong())
+            .on_hover_text("ホストごとの製品とバージョンを表にします（報告書用の CSV・脆弱性の検索リンク）")
+            .clicked()
+        {
+            open_versions = true;
+        }
         let (done, total) = f.progress;
         if done < total {
             ui.horizontal(|ui| {
@@ -169,26 +190,96 @@ impl PxApp {
                 ui.label(RichText::new(format!("調べています… {done} / {total} 件")).small());
             });
         }
-        ui.label(
-            RichText::new("記録した通信のヘッダや本文を調べるだけで、通信は送りません。").small().weak(),
-        );
         ui.separator();
+        let mut fold = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("まとめ方");
+            ui.selectable_value(&mut f.group_by, GroupBy::Check, "種類ごと").on_hover_text("検出の種類の下にホストを並べます");
+            ui.selectable_value(&mut f.group_by, GroupBy::Host, "ホストごと").on_hover_text("ホストの下に検出の種類を並べます");
+            ui.separator();
+            if ui.small_button("すべて開く").clicked() {
+                fold = Some(true);
+            }
+            if ui.small_button("すべて閉じる").clicked() {
+                fold = Some(false);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut f.search).hint_text("🔍 ホスト・検出名で絞り込み").desired_width(ui.available_width() - 40.0));
+            if !f.search.is_empty() && ui.small_button("✕").on_hover_text("絞り込みを解除").clicked() {
+                f.search.clear();
+            }
+        });
+        let needle = f.search.trim().to_lowercase();
+        let title_of = |check: &str| passive::check(check).map_or(check.to_string(), |c| c.title.to_string());
+        let hit = |g: &FindingGroup| needle.is_empty() || g.host.to_lowercase().contains(&needle) || title_of(&g.check).to_lowercase().contains(&needle);
+        // 絞り込み中は、一致したものが見えるように開いておく
+        let force = if needle.is_empty() { fold } else { Some(true) };
         egui::ScrollArea::vertical().id_salt("finding_groups").auto_shrink(false).show(ui, |ui| {
             if f.groups.is_empty() {
                 ui.label(RichText::new("検出はまだありません").weak());
             }
-            let mut last: Option<Severity> = None;
-            for g in &f.groups {
-                if last != Some(g.severity) {
-                    last = Some(g.severity);
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format!("重要度: {}", g.severity.label())).color(severity_color(ui, g.severity)).strong());
+            let groups: Vec<&FindingGroup> = f.groups.iter().filter(|g| hit(g)).collect();
+            if !f.groups.is_empty() && groups.is_empty() {
+                ui.label(RichText::new("絞り込みに一致する検出はありません").weak());
+            }
+            let is_sel = |g: &FindingGroup| f.selected.as_ref().is_some_and(|(c, h)| *c == g.check && *h == g.host);
+            match f.group_by {
+                GroupBy::Check => {
+                    // groups は重要度 → 種類 → ホストの順。種類ごとに、最初に出た順でまとめる
+                    let mut checks: Vec<(&str, Vec<&FindingGroup>)> = Vec::new();
+                    for g in &groups {
+                        match checks.iter_mut().find(|(c, _)| *c == g.check) {
+                            Some((_, members)) => members.push(g),
+                            None => checks.push((&g.check, vec![g])),
+                        }
+                    }
+                    let mut last: Option<Severity> = None;
+                    for (check, members) in &checks {
+                        let severity = members.iter().map(|g| g.severity).max().unwrap_or(Severity::Info);
+                        if last != Some(severity) {
+                            last = Some(severity);
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(format!("重要度: {}", severity.label())).color(severity_color(ui, severity)).strong());
+                        }
+                        let flows: i64 = members.iter().map(|g| g.flows).sum();
+                        let header = RichText::new(format!("{}   {} ホスト / {flows} 件", title_of(check), members.len()));
+                        egui::CollapsingHeader::new(header)
+                            .id_salt(("finding_check", check))
+                            .default_open(false)
+                            .open(force)
+                            .show(ui, |ui| {
+                                for g in members {
+                                    if ui.selectable_label(is_sel(g), format!("{}  ({} 件)", g.host, g.flows)).clicked() {
+                                        select = Some((g.check.clone(), g.host.clone()));
+                                    }
+                                }
+                            });
+                    }
                 }
-                let title = passive::check(&g.check).map_or(g.check.as_str(), |c| c.title);
-                let is_sel = f.selected.as_ref().is_some_and(|(c, h)| *c == g.check && *h == g.host);
-                let resp = ui.selectable_label(is_sel, format!("{title}\n    {}  ({} 件)", g.host, g.flows));
-                if resp.clicked() {
-                    select = Some((g.check.clone(), g.host.clone()));
+                GroupBy::Host => {
+                    let mut hosts: std::collections::BTreeMap<&str, Vec<&FindingGroup>> = std::collections::BTreeMap::new();
+                    for g in &groups {
+                        hosts.entry(g.host.as_str()).or_default().push(g);
+                    }
+                    for (host, members) in hosts {
+                        let severity = members.iter().map(|g| g.severity).max().unwrap_or(Severity::Info);
+                        let header = RichText::new(format!("{host}   {} 種類（最高: {}）", members.len(), severity.label()));
+                        egui::CollapsingHeader::new(header)
+                            .id_salt(("finding_host", host))
+                            .default_open(false)
+                            .open(force)
+                            .show(ui, |ui| {
+                                for g in members {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("[{}]", g.severity.label())).color(severity_color(ui, g.severity)));
+                                        if ui.selectable_label(is_sel(g), format!("{}  ({} 件)", title_of(&g.check), g.flows)).clicked() {
+                                            select = Some((g.check.clone(), g.host.clone()));
+                                        }
+                                    });
+                                }
+                            });
+                    }
                 }
             }
         });
@@ -343,16 +434,26 @@ impl PxApp {
     }
 
     fn versions_window(&mut self, ctx: &egui::Context) {
-        let Some(rows) = &self.findings.versions else { return };
+        let Some(all) = &self.findings.versions else { return };
+        let search = &mut self.findings.versions_search;
         let mut open = true;
         let mut save = false;
+        let needle = search.trim().to_lowercase();
+        let rows: Vec<VersionRow> = all
+            .iter()
+            .filter(|r| needle.is_empty() || r.host.to_lowercase().contains(&needle) || r.product.to_lowercase().contains(&needle))
+            .cloned()
+            .collect();
+        let rows = &rows;
         egui::Window::new("製品とバージョン").open(&mut open).default_size([860.0, 420.0]).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("CSV をコピー").clicked() {
+                ui.add(egui::TextEdit::singleline(search).hint_text("🔍 ホスト・製品で絞り込み").desired_width(220.0));
+                ui.label(if needle.is_empty() { format!("{} 行", rows.len()) } else { format!("{} 行 / 全 {} 行", rows.len(), all.len()) });
+                ui.separator();
+                if ui.button("CSV をコピー").on_hover_text("表示中の行をコピーします").clicked() {
                     ui.ctx().copy_text(versions::to_csv(rows));
                 }
-                save = ui.button("CSV で保存…").clicked();
-                ui.label(format!("{} 行", rows.len()));
+                save = ui.button("CSV で保存…").on_hover_text("表示中の行を保存します").clicked();
             });
             ui.label(
                 RichText::new("記録した応答のヘッダ・本文から推測したものです（通信は送りません）。バージョンを隠していても、ほかの手掛かりで判定できることがあります。検索リンクで公開されている脆弱性を確認してください。")

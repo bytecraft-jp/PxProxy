@@ -4,6 +4,7 @@ mod traffic;
 mod inspect;
 
 use super::PxApp;
+use egui::RichText;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
 use traffic::Report;
 
@@ -94,15 +95,24 @@ impl State {
     }
 }
 
+fn mode_help(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Search => "ヘッダ・本文をまとめて検索し、一致した通信を並べます（AND / OR が使えます）。",
+        Mode::Groups => "応答の本文・構造・ステータスなどが同じ通信をグループにまとめます。",
+        Mode::Timeline => "通信を時刻順に並べ、所要時間と、Referer・Location からの関連を表示します。",
+        Mode::Cookies => "Cookie の送信と Set-Cookie を、ホストと名前ごとに時系列で並べます。",
+        Mode::Inspect => "選んだ 1 件の通信の Query・JSON などの構造を表示します。ログや分析結果で行を選んでください。",
+    }
+}
+
 impl PxApp {
     pub(super) fn analysis_tab(&mut self, ui: &mut egui::Ui) {
         let a = &mut self.analysis;
         a.poll();
         ui.horizontal_wrapped(|ui| {
-            for (m,label) in MODES { ui.selectable_value(&mut a.mode,m,label); }
-            ui.separator();
-            ui.weak(format!("ログの表示対象 {} 件",self.history.ids.len()));
+            for (m,label) in MODES { ui.selectable_value(&mut a.mode,m,label).on_hover_text(mode_help(m)); }
         });
+        ui.label(RichText::new(mode_help(a.mode)).weak());
         ui.separator();
         match a.mode {
             Mode::Search => a.query.controls(ui),
@@ -121,8 +131,10 @@ impl PxApp {
                 ui.spinner();
                 if ui.button("中止").clicked() { a.job = None; a.message.clear(); }
             } else {
-                let run = ui.button("ログを分析").clicked();
-                let refine = ui.add_enabled(!a.pages.is_empty(),egui::Button::new("現在の結果から絞り込み")).clicked();
+                let run = ui.add_enabled(!self.history.ids.is_empty(), egui::Button::new(format!("▶ 条件に一致する {} 件を分析", self.history.ids.len())))
+                    .on_disabled_hover_text("条件に一致する通信がありません").clicked();
+                let refine = ui.add_enabled(!a.pages.is_empty(),egui::Button::new("表示中の分析結果だけで分析"))
+                    .on_hover_text("いま表示している分析結果の通信のうち、上の条件にも一致するものだけを対象に、もう一度分析します").clicked();
                 if (run || refine) && let Some(p) = &self.project {
                     let ids = if refine {
                         let page = &a.pages[a.active];

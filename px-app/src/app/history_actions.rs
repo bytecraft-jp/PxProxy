@@ -46,7 +46,7 @@ impl PxApp {
     /// 一覧のキー操作（↑ ↓ で移動、Ctrl+A ですべて選択、Delete で削除）。
     pub(super) fn handle_history_keys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input()
-            || self.history.ids.is_empty()
+            || self.history.rows().is_empty()
             || self.new_project_form.is_some()
             || self.history.confirm_delete.is_some()
             || !self.tab.has_list()
@@ -71,33 +71,37 @@ impl PxApp {
         if !up && !down {
             return;
         }
-        let cur = self.selected_flow_id.and_then(|id| self.history.ids.binary_search(&id).ok());
+        let rows = self.history.rows();
+        let cur = self.selected_flow_id.and_then(|id| rows.binary_search(&id).ok());
         let next = match (cur, down) {
-            (None, _) => self.history.ids.len() - 1,
-            (Some(i), true) => (i + 1).min(self.history.ids.len() - 1),
+            (None, _) => rows.len() - 1,
+            (Some(i), true) => (i + 1).min(rows.len() - 1),
             (Some(i), false) => i.saturating_sub(1),
         };
+        let id = rows[next];
         self.history.follow = false;
         self.history.scroll_to = Some(next);
-        self.pick_only(self.history.ids[next]);
-        self.select_flow(self.history.ids[next]);
+        self.pick_only(id);
+        self.select_flow(id);
     }
 
     /// 行のクリック（選択と詳細の表示）。
     pub(super) fn click_row(&mut self, id: i64, modifiers: Modifiers) {
-        update_picked(&mut self.history.picked, &mut self.history.anchor, &self.history.ids, id, modifiers);
+        let h = &mut self.history;
+        update_picked(&mut h.picked, &mut h.anchor, h.narrowed.as_deref().unwrap_or(&h.ids), id, modifiers);
         self.history.follow = false;
         self.select_flow(id);
     }
 
     /// 1 行だけを選ぶ（矢印キーなど）。
     pub(super) fn pick_only(&mut self, id: i64) {
-        update_picked(&mut self.history.picked, &mut self.history.anchor, &self.history.ids, id, Modifiers::NONE);
+        let h = &mut self.history;
+        update_picked(&mut h.picked, &mut h.anchor, h.narrowed.as_deref().unwrap_or(&h.ids), id, Modifiers::NONE);
     }
 
     pub(super) fn select_all_rows(&mut self) {
-        self.history.picked = self.history.ids.iter().copied().collect();
-        self.history.anchor = self.history.ids.first().copied();
+        self.history.picked = self.history.rows().iter().copied().collect();
+        self.history.anchor = self.history.rows().first().copied();
     }
 
     /// 行に色を付ける（None で外す）。一覧にはすぐ反映する。
@@ -144,6 +148,9 @@ impl PxApp {
         project.sink().delete(ids);
         self.history.pending_deletes.push(probe);
         self.history.ids.retain(|id| !gone.contains(id));
+        if let Some(rows) = &mut self.history.narrowed {
+            rows.retain(|id| !gone.contains(id));
+        }
         self.history.cache.retain(|id, _| !gone.contains(id));
         self.history.picked.retain(|id| !gone.contains(id));
         if self.history.anchor.is_some_and(|a| gone.contains(&a)) {
@@ -212,7 +219,7 @@ impl PxApp {
             RowAction::Delete(ids, what) => self.request_delete(ids, what),
             RowAction::DeleteShown => {
                 let what = if self.history.scanning { "一覧に表示中（本文の検索途中）の通信" } else { "一覧に表示中の通信" };
-                self.request_delete(self.history.ids.clone(), what.into());
+                self.request_delete(self.history.rows().to_vec(), what.into());
             }
             RowAction::DeleteOutOfScope => self.request_delete_out_of_scope(),
         }

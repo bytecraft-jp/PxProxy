@@ -30,9 +30,9 @@ const MAX_NAME: usize = 40;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct ScreenKey {
     origin: String,
-    method: String,
+    pub(super) method: String,
     /// クエリを除いたパス
-    path: String,
+    pub(super) path: String,
 }
 
 struct Screen {
@@ -290,10 +290,27 @@ impl ScreenMap {
         (None, None)
     }
 
+    /// すべての画面の折りたたみを開く / 閉じる。
+    pub(super) fn set_open_all(&self, ctx: &egui::Context, open: bool) {
+        for s in &self.screens {
+            let mut state = CollapsingState::load_with_default_open(ctx, screen_id(&s.key), true);
+            state.set_open(open);
+            state.store(ctx);
+        }
+    }
+
     /// 画面を並べて表示する。画面を選んだら `select` に入れる。
-    pub(super) fn tree(&self, ui: &mut egui::Ui, select: &mut Option<Option<ScreenKey>>) {
+    /// 絞り込み条件に一致した通信（`shown`）で表示した画面だけを出す。
+    pub(super) fn tree(&self, ui: &mut egui::Ui, select: &mut Option<Option<ScreenKey>>, shown: &std::collections::HashSet<i64>) {
+        let mut any = false;
         for i in 0..self.screens.len() {
-            self.screen_node(ui, i, select);
+            if self.screens[i].flows.iter().any(|id| shown.contains(id)) {
+                any = true;
+                self.screen_node(ui, i, select);
+            }
+        }
+        if !any && !self.screens.is_empty() {
+            ui.label(RichText::new("条件に一致する画面がありません").weak());
         }
     }
 
@@ -308,8 +325,7 @@ impl ScreenMap {
         };
         let has_body = !s.edges.is_empty() || !s.xhr.is_empty() || s.unused_forms().next().is_some();
         let resp = if has_body {
-            let id = egui::Id::new(("screen_map", &s.key));
-            let (_, header, _) = CollapsingState::load_with_default_open(ui.ctx(), id, true)
+            let (_, header, _) = CollapsingState::load_with_default_open(ui.ctx(), screen_id(&s.key), true)
                 .show_header(ui, header)
                 .body(|ui| self.screen_body(ui, i, select));
             header.inner
@@ -369,6 +385,10 @@ impl ScreenMap {
 }
 
 /// 分岐の印と、遷移のリクエスト・リダイレクト・ステータス。
+fn screen_id(key: &ScreenKey) -> egui::Id {
+    egui::Id::new(("screen_map", key))
+}
+
 fn route_labels(ui: &mut egui::Ui, e: &Edge, branch: bool) {
     // 経路は長くなりがちなので、印は先に出す（ペインが狭くても見えるように）
     if branch {

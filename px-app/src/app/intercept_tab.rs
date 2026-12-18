@@ -214,13 +214,13 @@ impl PxApp {
             }
             ui.separator();
             let has = selected.is_some();
-            if ui.add_enabled(has, egui::Button::new("Forward")).on_hover_text("Ctrl+F").clicked() {
+            if ui.add_enabled(has, egui::Button::new("選択を転送")).on_hover_text("Ctrl+F").clicked() {
                 self.resolve_selected(false);
             }
-            if ui.add_enabled(has, egui::Button::new("Drop")).on_hover_text("Ctrl+D").clicked() {
+            if ui.add_enabled(has, egui::Button::new("選択を破棄")).on_hover_text("Ctrl+D").clicked() {
                 self.resolve_selected(true);
             }
-            if ui.add_enabled(!self.intercept.held.is_empty(), egui::Button::new("すべて Forward")).clicked() {
+            if ui.add_enabled(!self.intercept.held.is_empty(), egui::Button::new(format!("保留中の全 {} 件を転送", self.intercept.held.len()))).clicked() {
                 self.proxy_ctx.interceptor().forward_all();
             }
             ui.separator();
@@ -282,7 +282,7 @@ impl PxApp {
         }
 
         egui::Panel::left("held_list").resizable(true).default_size(340.0).min_size(200.0).show(ui, |ui| {
-            ui.strong(format!("停止中 {} 件", self.intercept.held.len()));
+            ui.strong(format!("保留中 {} 件", self.intercept.held.len()));
             ui.add_space(4.0);
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for h in &self.intercept.held {

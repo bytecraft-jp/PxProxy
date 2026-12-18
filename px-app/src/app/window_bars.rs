@@ -1,6 +1,6 @@
 //! 画面の上下の枠（メニュー・ツールバー・タブ・ステータスバー）。
 
-use egui::{Align, Color32, Layout, RichText};
+use egui::{Color32, RichText};
 use px_proxy::CertAuthority;
 
 use super::project::{NewProjectForm, project_display_name};
@@ -48,13 +48,12 @@ impl PxApp {
                     self.menu_import_zip();
                 }
                 ui.separator();
-                let shown = self.history.ids.len();
                 if ui
-                    .add_enabled(has_project && idle, egui::Button::new(format!("HAR にエクスポート…（一覧に表示中の {shown} 件）")))
-                    .on_hover_text("ログの絞り込み条件に一致する通信を書き出します（TLS パススルーは除く）。行を右クリックすると選んだ行だけを書き出せます")
+                    .add_enabled(has_project && idle, egui::Button::new("HAR にエクスポート…（すべての通信）"))
+                    .on_hover_text("記録したすべての通信を書き出します（TLS パススルーは除く）。一部だけなら「ログ」の一覧の上の「HAR に保存…」を使います")
                     .clicked()
                 {
-                    self.menu_export_har(self.history.ids.clone());
+                    self.menu_export_har_all();
                 }
                 if ui
                     .add_enabled(has_project && idle, egui::Button::new("HAR をインポート…"))
@@ -87,110 +86,155 @@ impl PxApp {
                     self.codec_window.open_with(self.text_selection.as_ref());
                 }
             });
+            ui.separator();
+            if let Some(project) = &self.project {
+                let name = &project.manifest().name;
+                ui.add(egui::Label::new(RichText::new(format!("案件  {name}")).strong()).truncate())
+                    .on_hover_text(project.dir().display().to_string());
+            } else {
+                ui.weak("案件未選択");
+            }
         });
     }
 
     pub(super) fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let has_project = self.project.is_some();
-            let running = self.proxy.is_some();
-            ui.label("待受");
-            ui.add_enabled(!running, egui::TextEdit::singleline(&mut self.listen_addr).desired_width(140.0));
-            if running {
-                if ui.button("■ プロキシ停止").clicked() {
+        let has_project = self.project.is_some();
+        let running = self.proxy.is_some();
+        let dark = ui.visuals().dark_mode;
+        let accent = if running {
+            if dark { GREEN } else { Color32::from_rgb(14, 110, 68) }
+        } else {
+            ui.visuals().text_color()
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let state = if running { "● 待受中" } else { "○ 待受停止中" };
+            ui.label(RichText::new(state).strong().color(accent)).on_hover_text(
+                "プロキシの待受状態です。停止しても、アプリからの送信や通信済みのログの閲覧は可能です。"
+            );
+            if let Some(proxy) = &self.proxy {
+                ui.monospace(proxy.local_addr().to_string()).on_hover_text("現在の待受アドレス");
+                if ui.button("■ プロキシ停止").on_hover_text("新しい接続の受付を停止します。アプリからの送信は停止しません。").clicked() {
                     self.stop_proxy();
                 }
-                ui.label(RichText::new("● 記録中").color(GREEN));
             } else {
-                let resp = ui
-                    .add_enabled(has_project, egui::Button::new("▶ プロキシ開始"))
-                    .on_disabled_hover_text("先に案件を作成するか開いてください");
-                if resp.clicked() {
+                ui.add(egui::TextEdit::singleline(&mut self.listen_addr).desired_width(144.0)
+                    .hint_text("待受アドレス").font(egui::TextStyle::Monospace)).on_hover_text("待受アドレスとポート番号");
+                if ui.add_enabled(has_project, egui::Button::new("▶ プロキシ開始"))
+                    .on_disabled_hover_text("先に案件を作成するか開いてください").clicked() {
                     self.start_proxy();
                 }
-                ui.label(RichText::new("● 停止中").color(Color32::GRAY));
             }
             ui.separator();
             let intercepting = self.proxy_ctx.interceptor().is_enabled();
-            let (label, color) =
-                if intercepting { ("インターセプト: ON", yellow(ui)) } else { ("インターセプト: OFF", Color32::GRAY) };
-            let resp = ui
-                .add_enabled(has_project, egui::Button::new(RichText::new(label).color(color)))
-                .on_hover_text("ルールに一致した通信を止めて編集できます（設定タブで条件を変更）");
-            if resp.clicked() {
+            let (label, color) = match intercepting {
+                true => ("インターセプト ON", yellow(ui)),
+                false => ("インターセプト OFF", ui.visuals().text_color()),
+            };
+            if ui.add_enabled(has_project, egui::Button::selectable(intercepting, RichText::new(label).color(color)))
+                .on_hover_text("停止中も設定できます。新しい接続を受け付けるのは待受中だけです。").clicked() {
                 self.set_intercept(!intercepting);
             }
-            ui.separator();
-            match &self.project {
-                Some(p) => {
-                    ui.label("案件:");
-                    ui.strong(&p.manifest().name).on_hover_text(p.dir().display().to_string());
-                }
-                None => {
-                    ui.label(RichText::new("案件未選択").weak());
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if has_project {
-                    ui.checkbox(&mut self.history.follow, "末尾に追従");
-                    ui.separator();
-                    if self.history.applied.is_default() {
-                        ui.label(format!("{} 件", self.history.total));
-                    } else {
-                        ui.label(format!("{} / {} 件", self.history.ids.len(), self.history.total));
-                    }
-                    if self.history.scanning {
-                        ui.label(RichText::new(format!("本文を検索中… #{} まで", self.history.last_id)).weak());
-                        ui.spinner();
-                    }
-                    if self.history.picked.len() > 1 {
-                        ui.separator();
-                        ui.label(format!("{} 件を選択中", self.history.picked.len()))
-                            .on_hover_text("右クリックで色付け・削除（Ctrl+クリックで追加 / 解除、Shift+クリックで範囲、Ctrl+A ですべて）");
-                    }
-                }
-            });
         });
     }
 
     pub(super) fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let running = self.proxy.is_some();
+        let held = self.intercept.held.len();
+        let intercept = if held > 0 {
+            RichText::new(format!("インターセプト ({held})")).color(yellow(ui)).strong()
+        } else {
+            RichText::new("インターセプト")
+        };
+        let repeater = match self.repeater.len() {
+            0 => RichText::new("再送信"),
+            n => RichText::new(format!("再送信 ({n})")),
+        };
+        let comparer = match self.comparer.len() {
+            0 => RichText::new("データ比較"),
+            n => RichText::new(format!("データ比較 ({n}/2)")),
+        };
+        let dark = ui.visuals().dark_mode;
+        let blue = if dark { Color32::from_rgb(142, 199, 255) } else { Color32::from_rgb(26, 87, 154) };
+        let amber = yellow(ui);
+        let groups: &[&[(Tab, RichText, &str)]] = &[
+            &[
+                (Tab::History, RichText::new("ログ"), "記録した通信を絞り込み、一覧・サイトマップ・通信分析で見る"),
+                (Tab::Intercept, intercept, "保留中の通信を確認する"),
+            ],
+            &[
+                (Tab::Repeater, repeater, "リクエストを編集して再送信する"),
+                (Tab::Intruder, RichText::new(if self.intruder.running() { "連続送信 …" } else { "連続送信" }), "連続送信の設定と実行履歴を見る"),
+            ],
+            &[
+                (Tab::Findings, RichText::new("検出"), "記録した通信から見つかった項目を見る"),
+                (Tab::AccessCheck, RichText::new(if self.access_check.running() { "権限チェック …" } else { "権限チェック" }), "権限チェックの設定と結果を見る"),
+                (Tab::ActiveCheck, RichText::new(if self.active_check.running() { "能動チェック …" } else { "能動チェック" }), "能動チェックの設定と結果を見る"),
+            ],
+            &[
+                (Tab::Endpoints, RichText::new("集計"), "エンドポイント別に通信を集計する"),
+                (Tab::Comparer, comparer, "2 件のデータの差分を見る"),
+            ],
+            &[
+                (Tab::Settings, RichText::new("診断対象 / ルール"), "診断の対象範囲とルールを設定する"),
+                (Tab::Mock, RichText::new("ダミーサーバ"), "ダミーの応答を設定する"),
+            ],
+        ];
+        let mut next = self.tab;
         ui.horizontal_wrapped(|ui| {
-            let n = self.intercept.held.len();
-            let intercept = if n > 0 {
-                RichText::new(format!("インターセプト ({n})")).color(yellow(ui)).strong()
-            } else {
-                RichText::new("インターセプト")
-            };
-            let repeater = match self.repeater.len() {
-                0 => RichText::new("再送信"),
-                n => RichText::new(format!("再送信 ({n})")),
-            };
-            let comparer = match self.comparer.len() {
-                0 => RichText::new("データ比較"),
-                n => RichText::new(format!("データ比較 ({n}/2)")),
-            };
-            for (tab, label) in [
-                (Tab::Settings, RichText::new("診断対象 / ルール")),
-                (Tab::History, RichText::new("ログ")),
-                (Tab::SiteMap, RichText::new("サイトマップ")),
-                (Tab::Findings, RichText::new("検出")),
-                (Tab::Endpoints, RichText::new("集計")),
-                (Tab::Intercept, intercept),
-                (Tab::Repeater, repeater),
-                (Tab::Intruder, RichText::new(if self.intruder.running() { "連続送信 …" } else { "連続送信" })),
-                (Tab::AccessCheck, RichText::new(if self.access_check.running() { "権限チェック …" } else { "権限チェック" })),
-                (Tab::ActiveCheck, RichText::new(if self.active_check.running() { "能動チェック …" } else { "能動チェック" })),
-                (Tab::Comparer, comparer),
-                (Tab::Analysis, RichText::new("通信分析")),
-                (Tab::Mock, RichText::new("ダミーサーバ")),
-            ] {
-                if ui.selectable_label(self.tab == tab, label).clicked() && self.tab != tab {
-                    self.tab = tab;
-                    // 別タブで選んだ文字列をデコード窓に持ち込まない
-                    self.text_selection = None;
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding = egui::vec2(7.0, 5.0);
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let gap = ui.spacing().item_spacing.x;
+            let padding = ui.spacing().button_padding.x * 2.0;
+            for (i, group) in groups.iter().enumerate() {
+                if i > 0 {
+                    // 機能のまとまりを保って改行し、行頭の区切り線は省く。
+                    let width = group.iter().map(|(_, label, _)| {
+                        let text = ui.painter().layout_no_wrap(label.text().into(), font.clone(), blue);
+                        text.size().x + padding + gap
+                    }).sum::<f32>();
+                    if ui.available_size_before_wrap().x < width + 12.0 {
+                        ui.end_row();
+                    } else {
+                        ui.separator();
+                    }
+                }
+                for (tab, label, tip) in *group {
+                    // 「ログ」は一覧・サイトマップ・通信分析のどれを開いていても選択中にする
+                    let selected = *tab == self.tab || *tab == Tab::History && self.tab.is_log();
+                    let text = if selected { label.clone().strong() } else { label.clone() };
+                    let button = egui::Button::selectable(selected, text)
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(0.0, 29.0));
+                    let response = ui.add(button).on_hover_text(*tip);
+                    if selected {
+                        let rect = response.rect.shrink2(egui::vec2(4.0, 1.0));
+                        ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], egui::Stroke::new(2.0, blue));
+                    }
+                    if response.clicked() && !selected {
+                        next = if *tab == Tab::History { self.log_view } else { *tab };
+                    }
                 }
             }
         });
+        if next != self.tab {
+            self.tab = next;
+            self.text_selection = None;
+        }
+        if matches!(self.tab, Tab::Intruder | Tab::Repeater) && running {
+            ui.small("この画面からの送信はプロキシを停止しても続きます。");
+        }
+        if !running {
+            match self.tab {
+                Tab::Intercept => { ui.small("待受停止中のため、新しい接続は受け付けません。インターセプトの設定は変更できます。"); }
+                Tab::Mock => { ui.small("停止中も設定変更とアプリ内の応答は可能です。ブラウザから新しい接続は受け付けません。"); }
+                Tab::Repeater | Tab::Intruder | Tab::AccessCheck | Tab::ActiveCheck => {
+                    ui.label(RichText::new("待受停止中でも送信は可能です。プロキシの停止では実行中の送信は止まりません。").small().color(amber));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// 左にメッセージ、右に CA の場所。重ならないよう右を先に置き（幅の 4 割まで）、

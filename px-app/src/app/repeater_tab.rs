@@ -309,7 +309,7 @@ impl PxApp {
                 }
                 ui.add_space(6.0);
             }
-            if ui.button("＋").on_hover_text("空のタブを追加").clicked() {
+            if ui.button("＋ 空のタブ").on_hover_text("新規の編集タブを開きます。通信は発生しません").clicked() {
                 let text = "GET / HTTP/1.1\nHost: example.com\n\n".to_string();
                 self.repeater.add("https://example.com".into(), text, None, "新規".into());
             }

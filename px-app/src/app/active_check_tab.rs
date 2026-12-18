@@ -65,13 +65,24 @@ impl Mode {
         }
     }
 
+    /// 何を送って、何を見るか。
+    fn what(self) -> &'static str {
+        match self {
+            Mode::Race => "登録した通信ごとに、同じリクエストを「同時に送る数」だけ同時に送ります。クーポンの二重使用・ポイントの二重付与など、1 回だけのはずの処理が重複して成功しないかを見ます。",
+            Mode::SequentialId => "URL・パラメータの中の数値（ID）を前後にずらして送り、他人のデータが見えないかを見ます。2xx で元と違う内容が返ったら「要確認」にします。",
+            Mode::HiddenPaths => "登録した通信のホストごとに、下の一覧のパスを GET します。公開してはいけないファイルや管理画面が無いかを見ます。ホストごとに 1 件登録すれば十分です。",
+            Mode::Symbols => "各パラメータの値に記号を入れて送り、記号がそのまま応答に出ないか（エスケープ漏れ）、SQL などのエラーが出ないかを見ます。",
+            Mode::Encoding => "各パラメータに全角や別表記の記号を入れて送り、サーバー側で素の記号に戻って応答に出ないか（フィルタのすり抜け）を見ます。",
+        }
+    }
+
     fn help(self) -> &'static str {
         match self {
-            Mode::Race => "同じリクエストを少数だけ同時に送ります。クーポン・ポイント・在庫など 1 回だけ成功すべき処理が、複数回成功しないかを見ます。更新系なので「更新系も送る」を有効にしたときだけ送ります。",
-            Mode::SequentialId => "URL の末尾に近い数値を前後に少しずらして、同じ認証情報で送ります。2xx で元と違う内容が返れば、他人の資源が見えている候補です。",
-            Mode::HiddenPaths => "対象の通信のホストごとに、下の一覧のパスを 1 回ずつ GET します。2xx・401・403 は存在する候補です。",
-            Mode::Symbols => "各パラメータ（Query・Cookie・form・JSON）に記号 ' \" < > を入れ、エスケープされずに返るか、エラーが出るかを見ます。",
-            Mode::Encoding => "各パラメータに < > とその全角を入れます。エスケープの後に全角を半角にするサーバでは、全角だけが素の記号に戻ります（フィルタのすり抜けの候補）。",
+            Mode::Race => "同じ操作が重複して処理される可能性があります。注文や決済など、取り消せない操作に注意してください。",
+            Mode::SequentialId => "元の通信とは異なるデータにアクセスする可能性があります。閲覧権限や個人情報の扱いに注意してください。",
+            Mode::HiddenPaths => "元の通信とは別の場所にもアクセスします。一覧は送信先の候補で、実際に見つかったファイルではありません。",
+            Mode::Symbols => "元の入力内容が変わります。サーバー側のエラーやログへの記録が発生する場合があります。",
+            Mode::Encoding => "文字の全角・半角の扱いに関する項目です。表記の違いだけでは問題の有無を判断できません。",
         }
     }
 }
@@ -80,6 +91,16 @@ struct RunningCheck {
     cancel: watch::Sender<bool>,
     results: Receiver<CheckRow>,
     handle: JoinHandle<()>,
+}
+
+/// 判定の意味（結果の件数のボタンと表の「判定」に出す）。
+fn finding_help(f: Finding) -> &'static str {
+    match f {
+        Finding::Interesting => "人が内容を確認すべき兆候があります。問題が確定したわけではありません",
+        Finding::Normal => "このチェックでは兆候が見つかりませんでした。安全が確認できたという意味ではありません",
+        Finding::Unknown => "元の通信が 2xx でない・通信エラー・調べるパラメータが無い、などで判定できませんでした",
+        Finding::Skipped => "更新系・ログアウト・削除などのため、安全のため送っていません",
+    }
 }
 
 pub(super) struct ActiveCheckState {
@@ -94,8 +115,14 @@ pub(super) struct ActiveCheckState {
     results: Vec<CheckRow>,
     running: Option<RunningCheck>,
     cancelled: bool,
-    review_only: bool,
+    failed: bool,
+    last_mode: Option<Mode>,
+    confirm_send: bool,
+    /// 結果の表に出す判定。None ならすべて
+    only: Option<Finding>,
     selected: Option<usize>,
+    /// 「① 調べる通信」で選んだ通信の詳細を出している
+    showing_target: bool,
 }
 
 impl Default for ActiveCheckState {
@@ -111,8 +138,12 @@ impl Default for ActiveCheckState {
             results: Vec::new(),
             running: None,
             cancelled: false,
-            review_only: false,
+            failed: false,
+            last_mode: None,
+            confirm_send: false,
+            only: None,
             selected: None,
+            showing_target: false,
         }
     }
 }
@@ -120,6 +151,83 @@ impl Default for ActiveCheckState {
 impl ActiveCheckState {
     pub(super) fn running(&self) -> bool {
         self.running.is_some()
+    }
+
+    pub(super) fn has_selection(&self) -> bool {
+        self.selected.is_some() || self.showing_target
+    }
+
+    fn status(&self) -> &'static str {
+        if let Some(run) = &self.running {
+            if *run.cancel.borrow() { "中止処理中" } else { "実行中" }
+        } else if self.failed {
+            "異常終了"
+        } else if self.cancelled {
+            "中止済み"
+        } else if self.last_mode.is_some() {
+            "処理終了"
+        } else {
+            "未実行"
+        }
+    }
+
+    /// 画面の上に固定する見出し: 状態・中止・詳細を閉じる、と初回の説明。
+    fn safety_summary(&mut self, ui: &mut egui::Ui) {
+        let caution = yellow(ui);
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("能動チェック");
+            ui.separator();
+            let color = if self.failed { RED } else if self.running() || self.cancelled { caution } else { ui.visuals().text_color() };
+            ui.colored_label(color, RichText::new(self.status()).strong());
+            if let Some(mode) = self.last_mode {
+                ui.label(format!("{} の結果  {} 件", mode.label(), self.results.len()));
+            }
+            if let Some(run) = &self.running {
+                ui.spinner();
+                if ui.add_enabled(!*run.cancel.borrow(), egui::Button::new("■ 中止")).clicked() {
+                    let _ = run.cancel.send(true);
+                }
+                ui.label("中止しても送信済みの操作は取り消せません。");
+            }
+            if self.has_selection() && ui.button("詳細を閉じる").clicked() {
+                self.selected = None;
+                self.showing_target = false;
+            }
+        });
+        if !self.running() && self.last_mode.is_none() {
+            ui.strong("ログをもとに新しい通信を送り、サーバーの反応を調べます。");
+            ui.label("記録済みの通信を見たいだけなら「ログ」や「通信分析」で確認できます。追加の送信は不要です。");
+            ui.label("事前に通信ログが必要です。ログインの有無は問いません。全画面を自動で巡回する機能ではありません。");
+            ui.label("送信の許可を得た環境でのみ使用してください。中止しても送信済みの操作は取り消せません。");
+        }
+        ui.label(RichText::new("手順: ① 調べる通信を登録 → ② チェックの種類を選ぶ → ③ 送信内容を確認して開始 → ④ 結果の「要確認」を確認").strong());
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) -> bool {
+        if !self.confirm_send { return false; }
+        let mut accepted = false;
+        let dialog = egui::Modal::new(egui::Id::new("active_check_confirm")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("実際に通信を送信しますか？");
+            ui.label("この画面を開いただけでは送信されません。「キャンセル」で送信せずに戻れます。");
+            ui.label(format!("対象の通信  {} 件　／　選択中の種類  {}", self.targets.len(), self.mode.label()));
+            ui.label(format!("送信回数の上限  {} 回", active_check::MAX_REQUESTS));
+            ui.label(self.mode.help());
+            if self.allow_updates {
+                ui.colored_label(RED, "更新系メソッドが許可されています。登録や変更は中止しても元に戻りません。");
+            }
+            if !self.results.is_empty() {
+                ui.label(format!("前回の結果 {} 件は一覧から消えます。記録済みの通信はログに残ります。", self.results.len()));
+            }
+            ui.label("許可された範囲であることを確認してください。");
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("キャンセル").clicked() { self.confirm_send = false; }
+                if ui.button("送信を開始する").clicked() { accepted = true; }
+            });
+        });
+        if dialog.should_close() || accepted { self.confirm_send = false; }
+        accepted
     }
 
     #[cfg(test)]
@@ -215,6 +323,8 @@ impl PxApp {
         check.results.clear();
         check.selected = None;
         check.cancelled = false;
+        check.failed = false;
+        check.last_mode = Some(check.mode);
         check.running = Some(RunningCheck { cancel, results, handle });
         self.status_message = format!("能動チェック（{}）を開始しました", check.mode.label());
     }
@@ -231,6 +341,7 @@ impl PxApp {
         check.results.extend(run.results.try_iter());
         check.cancelled = *run.cancel.borrow();
         let failed = self.runtime.block_on(run.handle).is_err();
+        check.failed = failed;
         let review = check.results.iter().filter(|r| r.finding.needs_review()).count();
         self.status_message = format!(
             "能動チェック: {}（要確認 {review} 件 / 結果 {} 件）",
@@ -249,44 +360,41 @@ impl PxApp {
     }
 
     pub(super) fn active_check_tab(&mut self, ui: &mut egui::Ui) {
-        let has_scope = self.settings.scope.has_include();
-        let check = &mut self.active_check;
-        let running = check.running();
-        let mut start = false;
-        let mut add_shown = false;
-        let mut load_paths = false;
-        ui.horizontal_wrapped(|ui| {
-            if let Some(run) = &check.running {
-                ui.spinner();
-                if ui.add_enabled(!*run.cancel.borrow(), egui::Button::new("■ 中止")).clicked() {
-                    let _ = run.cancel.send(true);
-                }
-            } else {
-                let ready = has_scope && (!check.targets.is_empty()) && (check.mode != Mode::HiddenPaths || !check.path_list().is_empty());
-                start = ui.add_enabled(ready, egui::Button::new("▶ 開始")).clicked();
-                ui.label(format!("通信 {} 件・送信 約 {} 回（上限 {}）", check.targets.len(), check.estimate().min(active_check::MAX_REQUESTS), active_check::MAX_REQUESTS));
-            }
-            ui.separator();
-            ui.add_enabled_ui(!running, |ui| {
-                add_shown = ui.button("ログに表示中の通信を追加").on_hover_text("ログの絞り込みの結果をまとめて追加します").clicked();
-                if ui.button("対象をクリア").clicked() {
-                    check.targets.clear();
-                }
-                ui.label("送信間隔 (ms)");
-                ui.add(egui::DragValue::new(&mut check.interval_ms).range(0..=60_000));
-                ui.checkbox(&mut check.allow_updates, "更新系のメソッド（POST・PUT・PATCH など）も送る").on_hover_text("送るたびにデータが登録・変更されます。DELETE とログアウト・削除らしい通信は、有効にしても送りません");
-            });
+        egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.active_check.safety_summary(ui);
         });
-        if !has_scope {
-            ui.colored_label(RED, "「診断対象 / ルール」タブで、診断対象に含めるホストを設定してください（設定したホストにだけ送ります）");
-        }
+        // 見出し（状態と中止ボタン）は固定し、設定と結果をスクロールする
+        egui::ScrollArea::vertical()
+            .id_salt("active_page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.active_check_contents(ui));
+    }
+
+    fn active_check_contents(&mut self, ui: &mut egui::Ui) {
+        let has_scope = self.settings.scope.has_include();
+        let running = self.active_check.running();
+        ui.add_space(4.0);
+
+        // ① 調べる通信
+        let mut targets = std::mem::take(&mut self.active_check.targets);
+        let target_action = self.check_targets_section(ui, &mut targets, "能動チェック", MAX_TARGETS, running);
+        self.active_check.targets = targets;
+        ui.separator();
+
+        // ② チェックの種類
+        let check = &mut self.active_check;
+        let mut load_paths = false;
+        let mut open_scope = false;
+        ui.heading("② チェックの種類");
         ui.add_enabled_ui(!running, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label("チェック:");
                 for mode in Mode::ALL {
-                    ui.selectable_value(&mut check.mode, mode, mode.label());
+                    ui.selectable_value(&mut check.mode, mode, mode.label()).on_hover_text(mode.what());
                 }
-                ui.separator();
+            });
+            ui.label(check.mode.what());
+            ui.horizontal_wrapped(|ui| {
                 match check.mode {
                     Mode::Race => {
                         ui.label("同時に送る数");
@@ -297,43 +405,114 @@ impl PxApp {
                         ui.add(egui::DragValue::new(&mut check.id_range).range(1..=MAX_ID_RANGE));
                     }
                     Mode::HiddenPaths => {
+                        ui.label(format!("送るパス {} 件（最大 {MAX_PATHS} 件）", check.path_list().len()));
                         load_paths = ui.button("一覧をファイルから読み込む…").on_hover_text("1 行に 1 パス。# で始まる行は無視します").clicked();
                         if ui.button("初期の一覧に戻す").clicked() {
                             check.paths = DEFAULT_PATHS.into();
                         }
-                        ui.label(format!("{} 件（最大 {MAX_PATHS} 件）", check.path_list().len()));
                     }
                     Mode::Symbols | Mode::Encoding => {}
                 }
             });
-            ui.label(RichText::new(check.mode.help()).weak());
+            ui.colored_label(yellow(ui), check.mode.help());
             if check.mode == Mode::HiddenPaths {
                 egui::ScrollArea::vertical().id_salt("active_paths").max_height(120.0).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut check.paths).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).desired_rows(4));
                 });
             }
         });
-        ui.label(RichText::new("送るのは診断対象のホストだけです。大量の送信は DoS と誤解されるため、送信数に上限を設けています。").small().weak());
         ui.separator();
 
+        // ③ 送信
+        ui.heading("③ 送信");
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("送信間隔");
+                ui.add(egui::DragValue::new(&mut check.interval_ms).range(0..=60_000).suffix(" ミリ秒"));
+                ui.checkbox(&mut check.allow_updates, "データの登録・変更を伴う通信も許可（POST など）")
+                    .on_hover_text("送信先のデータが登録・変更される場合があります。");
+            });
+        });
+        if check.allow_updates {
+            ui.colored_label(RED, "更新を許可中です。データが登録・変更される可能性があります。");
+        } else {
+            ui.small("更新系（POST など）の通信は送りません。それでもデータが変わらない保証はありません。");
+        }
+        let empty_paths = check.mode == Mode::HiddenPaths && check.path_list().is_empty();
+        if !running {
+            if check.targets.is_empty() {
+                ui.colored_label(RED, "・① で調べる通信を登録してください");
+            }
+            if empty_paths {
+                ui.colored_label(RED, "・② の送るパスの一覧が空です");
+            }
+            if !has_scope {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(RED, "・送信先にしてよいホストが未設定です（診断対象に含めたホストにだけ送ります）");
+                    open_scope = ui.button("「診断対象 / ルール」を開く").clicked();
+                });
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if running {
+                ui.label("実行中です。止めるときは画面上の「■ 中止」を押してください。");
+            } else {
+                let ready = has_scope && !check.targets.is_empty() && !empty_paths;
+                if ui.add_enabled(ready, egui::Button::new("送信内容を確認…")).on_hover_text("確認の画面を出します。まだ送信しません").clicked() {
+                    check.confirm_send = true;
+                }
+                if !ready {
+                    check.confirm_send = false;
+                }
+                if ready {
+                    ui.label(format!("送信の目安  約 {} 回（上限 {} 回）", check.estimate().min(active_check::MAX_REQUESTS), active_check::MAX_REQUESTS));
+                }
+            }
+        });
+        let start = check.confirm_dialog(ui.ctx());
+        ui.separator();
+
+        // ④ 結果
         let mut clicked = None;
         let mut compare = None;
         let mut repeater = None;
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut check.review_only, "要確認のみ");
-            let count = |f: Finding| check.results.iter().filter(|r| r.finding == f).count();
-            for f in [Finding::Interesting, Finding::Normal, Finding::Unknown, Finding::Skipped] {
-                ui.label(RichText::new(format!("{}: {}", f.label(), count(f))).weak());
-            }
-            if check.cancelled {
-                ui.label("（中止）");
-            }
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("④ 結果");
+            ui.small("案件を閉じるとこの一覧は消えます。記録された通信は「ログ」に残ります。");
         });
-        let shown: Vec<usize> = (0..check.results.len()).filter(|&i| !check.review_only || check.results[i].finding.needs_review()).collect();
+        if check.results.is_empty() {
+            ui.weak(if running {
+                "まだ結果は届いていません。"
+            } else if check.last_mode.is_none() {
+                "未実行のため、表示する結果はありません。"
+            } else {
+                "結果はありません。安全性を確認できたという意味ではありません。"
+            });
+        } else {
+            ui.label("結果は今回調べた範囲に限られます。「要確認」が 0 件でも、サイト全体の安全性は判断できません。");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("表示:");
+                ui.selectable_value(&mut check.only, None, format!("すべて {}", check.results.len()));
+                for f in [Finding::Interesting, Finding::Normal, Finding::Unknown, Finding::Skipped] {
+                    let n = check.results.iter().filter(|r| r.finding == f).count();
+                    let text = RichText::new(format!("{} {n}", f.label()));
+                    let text = if f.needs_review() { text.color(yellow(ui)).strong() } else { text };
+                    ui.selectable_value(&mut check.only, Some(f), text).on_hover_text(finding_help(f));
+                }
+            });
+            ui.small("行をクリックすると送った通信を下に表示します。右クリックで元の通信とのデータ比較。");
+        }
+        let only = check.only;
+        let shown: Vec<usize> = (0..check.results.len()).filter(|&i| only.is_none_or(|f| check.results[i].finding == f)).collect();
+        if !check.results.is_empty() && shown.is_empty() {
+            ui.label("この表示に該当する行はありません。");
+        }
+        if !check.results.is_empty() {
         ui.style_mut().interaction.selectable_labels = false;
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
         TableBuilder::new(ui)
             .id_salt("active_check_results")
+            .min_scrolled_height(100.0)
             .striped(true)
             .resizable(true)
             .sense(egui::Sense::click())
@@ -345,9 +524,20 @@ impl PxApp {
             .column(Column::exact(60.0))
             .column(Column::remainder().at_least(120.0).clip(true))
             .header(row_h, |mut header| {
-                for name in ["通信", "試したこと", "URL", "判定", "Status", "備考"] {
+                let heads = [
+                    ("元の通信", "登録した通信の番号"),
+                    ("内容", "何を変えて送ったか"),
+                    ("URL", ""),
+                    ("判定", "判定の意味は、上の件数のボタンにマウスを乗せると表示します"),
+                    ("HTTP", "送った通信のステータス"),
+                    ("詳細", "判定の理由"),
+                ];
+                for (name, help) in heads {
                     header.col(|ui| {
-                        ui.strong(name);
+                        let r = ui.strong(name);
+                        if !help.is_empty() {
+                            r.on_hover_text(help);
+                        }
                     });
                 }
             })
@@ -369,7 +559,7 @@ impl PxApp {
                     });
                     row.col(|ui| {
                         let text = RichText::new(r.finding.label());
-                        ui.label(if r.finding.needs_review() { text.color(yellow(ui)).strong() } else { text });
+                        ui.label(if r.finding.needs_review() { text.color(yellow(ui)).strong() } else { text }).on_hover_text(finding_help(r.finding));
                     });
                     row.col(|ui| {
                         if let Some(s) = r.status {
@@ -400,14 +590,21 @@ impl PxApp {
                     });
                 });
             });
+        }
 
         if let Some((index, id)) = clicked {
             self.active_check.selected = Some(index);
+            self.active_check.showing_target = false;
             self.select_flow(id);
         }
-        if add_shown {
-            let ids = self.history.ids.clone();
-            self.add_to_active_check(&ids);
+        if let Some(action) = target_action
+            && self.apply_target_action(action).is_some()
+        {
+            self.active_check.selected = None;
+            self.active_check.showing_target = true;
+        }
+        if open_scope {
+            self.tab = Tab::Settings;
         }
         if load_paths && let Some(path) = rfd::FileDialog::new().set_title("隠しファイルの一覧").pick_file() {
             match std::fs::read(&path) {

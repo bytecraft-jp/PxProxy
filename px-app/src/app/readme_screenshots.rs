@@ -262,7 +262,10 @@ fn readme_screenshots() {
     // 検出: パッシブチェックの結果
     h.state_mut().tab = Tab::Findings;
     settle(&mut h, "ソフトウェアのバージョンを開示");
+    // 検出の種類を開いて、その下のホストを選ぶ
     h.query_all_by_label_contains("SQL のエラーメッセージ").next().unwrap().click();
+    h.run_steps(5);
+    h.query_all_by_label_contains("shop.example.com  (").next().unwrap().click();
     h.remove_cursor();
     settle(&mut h, "/search?q=");
     h.state_mut().select_flow(15);
