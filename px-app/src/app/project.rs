@@ -75,6 +75,7 @@ impl PxApp {
                 self.project = Some(project);
                 self.reader = Some(reader);
                 self.load_settings();
+                self.load_filter();
                 self.load_repeater();
                 self.load_intruder();
                 self.sync_scope_filter();
@@ -97,6 +98,7 @@ impl PxApp {
         self.intercept.held.clear();
         self.intercept.editors.clear();
         self.intercept.selected = None;
+        self.save_filter(true);
         self.save_repeater(true);
         self.clear_repeater();
         self.clear_intruder();

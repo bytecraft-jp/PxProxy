@@ -1,6 +1,10 @@
 //! History / サイトマップの一覧の絞り込み（フィルタバー）。
 //! 1 行目はよく使う条件、「詳細条件」を開くと本文検索・メソッド・長さ・所要時間・メモ・色で絞り込める。
 
+mod persistence;
+
+pub(super) use persistence::FilterSave;
+
 use egui::RichText;
 use px_store::{
     ALL_COLORS, ALL_KINDS, ALL_METHODS, ALL_STATUS, Filter, FlowKind, RowColor, MethodClass, NO_COLOR, SearchIn,
@@ -33,6 +37,13 @@ impl FilterForm {
             self.error = filter.error();
         }
         self.error.as_deref()
+    }
+
+    /// 長さ・所要時間の入力欄を条件に反映する。読めない値は使わない。
+    fn apply_amounts(&self, f: &mut Filter) {
+        let amount = |s: &str, units| parse_amount(s, units).ok().flatten();
+        f.length = (amount(&self.len_min, true), amount(&self.len_max, true));
+        f.duration_ms = (amount(&self.ms_min, false), amount(&self.ms_max, false));
     }
 
     /// 入力欄を空にする（開閉の状態は残す）。
@@ -271,9 +282,7 @@ impl PxApp {
                 }
             });
         }
-        let amount = |s: &str, units| parse_amount(s, units).ok().flatten();
-        f.length = (amount(&form.len_min, true), amount(&form.len_max, true));
-        f.duration_ms = (amount(&form.ms_min, false), amount(&form.ms_max, false));
+        form.apply_amounts(&mut f);
         if let Some(e) = form.error(&f) {
             ui.colored_label(RED, format!("{e}（直す前の条件で表示しています）"));
         }

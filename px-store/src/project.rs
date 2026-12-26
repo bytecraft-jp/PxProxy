@@ -21,6 +21,8 @@ pub const REPEATER_FILE: &str = "repeater.json";
 /// Intruder の設定と送信結果。中身は利用側が決める。
 const INTRUDER_HISTORY: &str = "intruder-history";
 pub const INTRUDER_FILE: &str = "intruder.json";
+/// 一覧の絞り込み条件。中身は利用側が決める。見ている人の表示の状態なので、zip には含めない。
+const FILTER_FILE: &str = "filter.json";
 pub const FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +105,10 @@ impl Project {
 
     pub fn repeater_path(&self) -> PathBuf {
         self.dir.join(REPEATER_FILE)
+    }
+
+    pub fn filter_path(&self) -> PathBuf {
+        self.dir.join(FILTER_FILE)
     }
 
     pub fn intruder_history_dir(&self) -> PathBuf {

@@ -7,7 +7,7 @@ use egui_extras::{Column, TableBuilder};
 use px_store::{Filter, FlowSource, FlowSummary, RowColor};
 
 use super::flow_menu::{MenuContext, flow_menu};
-use super::filter_bar::FilterForm;
+use super::filter_bar::{FilterForm, FilterSave};
 use super::history_actions::{self, DeleteRequest, RowAction};
 use super::style::{RED, row_display_color, severity_color, status_color, yellow};
 use super::PxApp;
@@ -21,6 +21,7 @@ pub(super) struct HistoryState {
     pub(super) filter: Filter,
     /// フィルタバーの数値の入力欄
     pub(super) filter_form: FilterForm,
+    pub(super) filter_save: FilterSave,
     /// 一覧に適用中の条件（フィルタバー + サイトマップで選んだノード）。`ids` はこの条件の結果
     pub(super) applied: Filter,
     /// 絞り込み条件に一致する ID（昇順）。
@@ -55,6 +56,7 @@ impl Default for HistoryState {
         Self {
             filter: Filter::default(),
             filter_form: FilterForm::default(),
+            filter_save: FilterSave::default(),
             applied: Filter::default(),
             ids: Vec::new(),
             narrowed: None,

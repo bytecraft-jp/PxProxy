@@ -607,4 +607,38 @@ fn every_tab_renders_recorded_traffic() {
     h.run_steps(3);
     let sent = h.state().selected_flow_id.unwrap();
     assert_eq!(h.state().reader.as_ref().unwrap().detail(sent).unwrap().unwrap().summary.source, FlowSource::Check);
+
+    h.state_mut().close_project();
+    drop(h);
+    filter_is_restored_per_project(tmp.path());
+}
+
+/// APPDATA を差し替えた `every_tab_renders_recorded_traffic` から呼ぶ（案件を開くと「最近の案件」に書くため）。
+fn filter_is_restored_per_project(tmp: &std::path::Path) {
+    let paths = ["a", "b"].map(|n| tmp.join(format!("{n}.pxproj")));
+    for p in &paths {
+        recorded_project(p);
+    }
+    let mut h = Harness::builder()
+        .with_size([1400.0, 900.0])
+        .build_eframe(|cc| PxApp::new(cc.egui_ctx.clone(), Default::default()).expect("アプリを起動できる"));
+    h.state_mut().open_project_dir(paths[0].clone());
+    wait_until(&mut h, |a| a.history.ids.len() == 5);
+    h.state_mut().history.filter.text = "files.example".into();
+    wait_until(&mut h, |a| a.history.ids.len() == 1);
+    assert!(h.state().project.as_ref().unwrap().filter_path().exists(), "閉じなくても保存する（強制終了に備える）");
+    // 別の案件には持ち越さず、戻ると元の条件になる
+    h.state_mut().open_project_dir(paths[1].clone());
+    wait_until(&mut h, |a| a.history.ids.len() == 5);
+    assert!(h.state().history.filter.is_default());
+    h.state_mut().open_project_dir(paths[0].clone());
+    wait_until(&mut h, |a| a.history.ids.len() == 1);
+    assert_eq!(h.state().history.filter.text, "files.example");
+    // 解除した状態も残る
+    h.get_by_label("絞り込みを解除").click();
+    wait_until(&mut h, |a| a.history.ids.len() == 5);
+    h.state_mut().close_project();
+    h.state_mut().open_project_dir(paths[0].clone());
+    wait_until(&mut h, |a| a.history.ids.len() == 5);
+    assert!(h.state().history.filter.is_default());
 }

@@ -408,6 +408,7 @@ impl eframe::App for PxApp {
         self.new_project_window(&ctx);
         self.codec_window(&ctx);
         self.delete_confirm_window(&ctx);
+        self.save_filter(false);
     }
 
     fn on_exit(&mut self) {
