@@ -131,7 +131,7 @@ impl PxApp {
         let mut flow_action = None;
         let mut to_access_check = None;
         let mut to_active_check = None;
-        let mut to_har: Option<Vec<i64>> = None;
+        let mut to_har = None;
         // (id, 確定したメモ)。None は取り消し
         let mut note_done: Option<Option<(i64, String)>> = None;
         let mut note_start = None;
@@ -313,7 +313,12 @@ impl PxApp {
                             to_active_check = Some(targets.clone());
                         }
                         if ui.button(format!("HAR に保存…（{what}）")).clicked() {
-                            to_har = Some(targets.clone());
+                            to_har = Some((targets.clone(), false));
+                        }
+                        if ui.button(format!("概要 HAR に保存…（{what}）"))
+                            .on_hover_text("ホスト・パスは仮名。ヘッダー、Cookie、クエリ、本文、メモは保存しません")
+                            .clicked() {
+                            to_har = Some((targets.clone(), true));
                         }
                         history_actions::history_row_menu(ui, &targets, shown, &mut row_action);
                         ui.separator();
@@ -357,8 +362,8 @@ impl PxApp {
         if let Some(ids) = to_active_check {
             self.add_to_active_check(&ids);
         }
-        if let Some(ids) = to_har {
-            self.menu_export_har(ids);
+        if let Some((ids, overview)) = to_har {
+            self.save_har(ids, overview);
         }
         if let Some(done) = note_done {
             self.history.note_edit = None;

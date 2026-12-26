@@ -6,6 +6,7 @@ mod display_format;
 mod endpoint_stats;
 mod fonts;
 mod graphql;
+mod html_viewer;
 mod launch_options;
 mod markup;
 mod message_view;
@@ -17,6 +18,16 @@ mod syntax_highlight;
 mod text_codec;
 
 fn main() -> eframe::Result {
+    // HTML の画面表示（本体が別プロセスとして起動する）
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some(html_viewer::ARG)
+        && let Some(dir) = args.next()
+    {
+        let icon = window_icon();
+        html_viewer::run(std::path::Path::new(&dir), (icon.rgba, icon.width, icon.height));
+        return Ok(());
+    }
+
     let opts = match launch_options::parse(std::env::args().skip(1)) {
         Ok(o) if o.help => {
             attach_console();

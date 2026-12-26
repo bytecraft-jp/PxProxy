@@ -8,6 +8,7 @@ name = "pxproxy"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = "3.27.0"
 blake3 = "1.8"
 regex = "1"
 encoding_rs = "0.8"
@@ -33,14 +34,19 @@ toml = "1.1.6"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 zstd = "0.14.0"
+# HTML のレスポンスを別ウィンドウで表示する（WebView2。Windows 専用）
+winit = "0.30"
+wry = { version = "0.58.2", default-features = false, features = ["devtools"] }
+# 記録からの表示で、ページの通信を横取りする（wry と同じ版）
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
 brotli = "9.0.0"
 egui_kittest = { version = "0.36.2", features = ["eframe", "wgpu"] }
-tempfile = "3.27.0"
 
 [build-dependencies]
 winresource = "0.1"

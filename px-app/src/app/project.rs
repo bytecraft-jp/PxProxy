@@ -72,6 +72,7 @@ impl PxApp {
                 self.status_message = format!("案件を開きました: {}  — 「プロキシ開始」で記録を始めます", project.dir().display());
                 self.set_title(Some(&project.manifest().name));
                 self.add_recent_project(project.dir().to_path_buf());
+                self.browsers.open_project(&project);
                 self.project = Some(project);
                 self.reader = Some(reader);
                 self.load_settings();
@@ -88,6 +89,7 @@ impl PxApp {
     }
 
     pub(super) fn close_project(&mut self) {
+        self.browsers.close_project();
         // 入力途中のメモは閉じる前の案件に保存する（別の案件の同じ id に書かないように）
         if let Some(e) = self.history.note_edit.take() {
             self.save_note(e.id, e.text);

@@ -14,7 +14,7 @@ use px_store::{FlowSource, NewFlow};
 use tokio::task::JoinHandle;
 
 use super::codec_window::{EditTarget, selection_menu, show_keeping_selection};
-use super::detail::{ViewMode, image_view};
+use super::detail::{ViewMode, html_button, image_view};
 use super::copy_save::{self, CopyAs};
 use super::editor_text::to_editor_text;
 use super::params_panel::params_ui;
@@ -451,6 +451,8 @@ impl PxApp {
         let selection = &mut self.text_selection;
         let params = &mut self.params_panel;
         let mut open_codec = false;
+        let mut show_html = None;
+        let shown_url = tab.history.get(tab.cursor).map(sent_url);
         split_pane::columns(ui, "repeater", |cols| {
             cols[0].strong("Request");
             if let Some(b) = &tab.binary_body {
@@ -501,6 +503,11 @@ impl PxApp {
                 if ui.small_button("コピー").on_hover_text("表示中のテキストをコピー").clicked() {
                     ui.ctx().copy_text(shown_text(&r.rendered, mode).to_owned());
                 }
+                if let Some(html) = &r.rendered.html
+                    && let Some(online) = html_button(ui)
+                {
+                    show_html = shown_url.map(|url| (url, html.clone(), online));
+                }
             });
             if let Some(e) = &r.error {
                 ui.colored_label(RED, format!("[エラー] {e}"));
@@ -536,9 +543,21 @@ impl PxApp {
         if open_codec {
             self.codec_window.open_with(self.text_selection.as_ref());
         }
+        if let Some((url, html, online)) = show_html {
+            self.show_html(url, &html, online);
+        }
         if send {
             self.send_repeater_request(selected);
         }
+    }
+}
+
+/// 送ったリクエストの URL（画面表示で相対パスの基準にする）。
+fn sent_url(s: &SentRequest) -> String {
+    let target = s.text.lines().next().and_then(|l| l.split(' ').nth(1)).unwrap_or("/");
+    match Origin::parse(&s.origin) {
+        Some(o) => crate::html_viewer::page_url(if o.https { "https" } else { "http" }, &o.host, o.port, target),
+        None => s.origin.clone(),
     }
 }
 

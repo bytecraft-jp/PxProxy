@@ -125,6 +125,7 @@ impl PxApp {
                     self.start_proxy();
                 }
             }
+            ui.add_enabled_ui(has_project, |ui| self.browser_menu(ui));
             ui.separator();
             let intercepting = self.proxy_ctx.interceptor().is_enabled();
             let (label, color) = match intercepting {

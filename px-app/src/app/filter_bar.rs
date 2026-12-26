@@ -162,8 +162,13 @@ impl PxApp {
             let rows = self.history.rows().len();
             ui.label(format!("一覧の {rows} 件を"));
             ui.add_enabled_ui(rows > 0, |ui| {
-                if ui.button("HAR に保存…").clicked() {
+                if ui.button("HAR に保存…").on_hover_text("認証情報や本文を含む通常の HAR を保存します").clicked() {
                     action = Some(0);
+                }
+                if ui.button("概要 HAR に保存…")
+                    .on_hover_text("ホスト・パスを仮名化し、ヘッダー、Cookie、クエリ、本文、メモを除外します。通信量と時間差は残ります")
+                    .clicked() {
+                    action = Some(3);
                 }
                 if ui.button("権限チェックに追加").on_hover_text("登録するだけで、送信はしません").clicked() {
                     action = Some(1);
@@ -185,6 +190,7 @@ impl PxApp {
             Some(0) => self.menu_export_har(rows),
             Some(1) => self.add_to_access_check(&rows),
             Some(2) => self.add_to_active_check(&rows),
+            Some(3) => self.save_har(rows, true),
             _ => {}
         }
     }

@@ -256,14 +256,17 @@ impl PxApp {
     }
 
     pub(super) fn detail_pane(&mut self, ui: &mut egui::Ui) {
-        let mut save = None;
-        self.detail_body(ui, &mut save);
+        let (mut save, mut show_html) = (None, None);
+        self.detail_body(ui, &mut save, &mut show_html);
         if let Some(req) = save {
             self.save_message(req);
         }
+        if let Some((url, html, online)) = show_html {
+            self.show_html(url, &html, online);
+        }
     }
 
-    fn detail_body(&mut self, ui: &mut egui::Ui, save: &mut Option<SaveRequest>) {
+    fn detail_body(&mut self, ui: &mut egui::Ui, save: &mut Option<SaveRequest>, show_html: &mut Option<(String, message_view::HtmlBody, bool)>) {
         let Self { detail, detail_search: search, preferred_view_modes: view_pref, codec_window: codec, text_selection: selection, .. } = self;
         let Some(d) = detail else {
             ui.centered_and_justified(|ui| ui.label(RichText::new("行を選択するとリクエスト/レスポンスを表示します").weak()));
@@ -370,6 +373,13 @@ impl PxApp {
                     }
                     let base = SaveRequest { id: d.id, side: i, original: d.show_orig[i], what: SavePart::Decoded };
                     copy_save::save_menu(ui, base, save);
+                    if i == 1
+                        && let Some(html) = &d.shown(i).html
+                        && let Some(online) = html_button(ui)
+                    {
+                        let s = &d.summary;
+                        *show_html = Some((crate::html_viewer::page_url(&s.scheme, &s.host, s.port, &s.target), html.clone(), online));
+                    }
                 });
                 let scroll_id = (title, d.show_orig[i], modes[i]);
                 egui::ScrollArea::both().id_salt(scroll_id).auto_shrink(false).show(ui, |ui| {
@@ -453,6 +463,31 @@ fn info_bar(ui: &mut egui::Ui, d: &mut Detail) {
             }
         }
     });
+}
+
+/// HTML のレスポンスを別ウィンドウで表示するボタン。押されたら対象に接続するか（右クリックのメニューで選んだとき）を返す。
+pub(super) fn html_button(ui: &mut egui::Ui) -> Option<bool> {
+    let button = ui.small_button("画面で表示").on_hover_text(
+        "HTML を別ウィンドウ（WebView2）で表示します。対象には通信せず、CSS・画像・JS は案件のログに記録したものを使います\
+         （記録に無いものは表示されません）。F12 で開発者ツール。\n右クリック: 対象に接続して表示",
+    );
+    let mut online = button.clicked().then_some(false);
+    button.context_menu(|ui| {
+        if ui.button("記録から表示（対象に通信しない）").clicked() {
+            online = Some(false);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button(RichText::new("対象に接続して表示…").color(egui::Color32::from_rgb(0xd0, 0x40, 0x40)))
+            .on_hover_text("CSS・画像・JS などを、プロキシ経由で対象から取得します。診断の許可期間・時間帯の中だけ使ってください")
+            .clicked()
+        {
+            online = Some(true);
+            ui.close();
+        }
+    });
+    online
 }
 
 /// ヘッダ + 画像プレビュー。原寸より大きくはせず、ペイン幅に収まるよう縮小する。

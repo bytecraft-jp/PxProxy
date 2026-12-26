@@ -423,6 +423,38 @@ fn passive_findings_are_recorded_and_rescanned() {
 }
 
 #[test]
+fn overview_har_keeps_relative_times_and_excludes_free_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("overview.pxproj");
+    let project = Project::create(&dir, None).unwrap();
+    let sink = project.sink();
+    let mut ids = Vec::new();
+    for (i, path) in ["/private?a=1", "/private?a=2", "/private2"].iter().enumerate() {
+        let mut f = flow("private.test", b"private-response".to_vec());
+        f.started_at_us = 1_700_000_000_000_000 + i as i64 * 1_000_000;
+        f.target = path.to_string();
+        f.method = "private-method".into();
+        f.req_head = b"private-method / private-version\r\nAuthorization: private-token\r\n\r\n".to_vec();
+        f.req_body = b"private-request".to_vec();
+        f.error = Some("private-error".into());
+        f.res_head = Some(b"HTTP/1.1 200 private-reason\r\nSet-Cookie: private-cookie\r\nLocation: /private\r\n\r\n".to_vec());
+        ids.push(sink.submit(f));
+    }
+    drop(sink);
+    project.close();
+    let out = tmp.path().join("overview.har");
+    assert_eq!(Project::export_overview_har(&dir, &ids, &out, &mut |_, _| true).unwrap(), 3);
+    let raw = std::fs::read_to_string(out).unwrap();
+    assert!(!raw.contains("private"));
+    let har: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let entries = &har["log"]["entries"];
+    assert_eq!(entries[0]["request"]["url"], entries[1]["request"]["url"]);
+    assert_ne!(entries[0]["request"]["url"], entries[2]["request"]["url"]);
+    assert_eq!(entries[0]["request"]["method"], "OTHER");
+    assert_eq!(entries[1]["startedDateTime"], "2000-01-01T00:00:01Z");
+}
+
+#[test]
 fn har_round_trip_keeps_messages_timing_and_notes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("h.pxproj");
@@ -486,6 +518,29 @@ fn har_round_trip_keeps_messages_timing_and_notes() {
     assert_eq!(a.summary.source, FlowSource::Import);
     assert_eq!(reader.har_http2(ids[0]).unwrap(), [true,true]);
     assert_eq!(reader.har_http2(ids[1]).unwrap(), [false,false]);
+    let overview = tmp.path().join("overview.har");
+    assert_eq!(Project::export_overview_har(&other_dir, &ids, &overview, &mut |_, _| true).unwrap(), 2);
+    let raw = std::fs::read_to_string(&overview).unwrap();
+    for private in ["example.com", "/v1/x", "q=1", "s=1", "a=1", "メモ", "image/png", "Created", "2026-"] {
+        assert!(!raw.contains(private), "概要 HAR に {private} が残っています");
+    }
+    let summary: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let first = &summary["log"]["entries"][0];
+    assert_eq!(first["request"]["url"], "https://host-1.invalid/path-1");
+    assert_eq!(first["request"]["method"], "POST");
+    assert_eq!(first["request"]["httpVersion"], "HTTP/2");
+    assert_eq!(first["response"]["httpVersion"], "HTTP/2");
+    assert_eq!(first["response"]["status"], 201);
+    assert_eq!(first["timings"], e["timings"]);
+    assert_eq!(first["request"]["bodySize"], 3);
+    for item in summary["log"]["entries"].as_array().unwrap() {
+        for side in ["request", "response"] {
+            assert_eq!(item[side]["headers"], serde_json::json!([]));
+            assert_eq!(item[side]["cookies"], serde_json::json!([]));
+        }
+        assert!(item["request"].get("postData").is_none());
+        assert!(item["response"]["content"].get("text").is_none());
+    }
     Project::export_har(&other_dir, &ids, &har, &mut |_, _| true).unwrap();
     let roundtrip: serde_json::Value = serde_json::from_slice(&std::fs::read(&har).unwrap()).unwrap();
     assert_eq!(roundtrip["log"]["entries"][0]["response"]["httpVersion"], "HTTP/2");
@@ -595,4 +650,36 @@ fn history_benchmark() {
         assert!(!groups.is_empty());
         eprintln!("after={after} search median={:?} grouping={:?}", samples[5], now.elapsed());
     }
+}
+
+#[test]
+fn recorded_response_prefers_latest_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("r.pxproj");
+    let project = Project::create(&dir, None).unwrap();
+    let sink = project.sink();
+    let with = |target: &str, status: u16, body: &[u8]| NewFlow {
+        target: target.into(),
+        status: Some(status),
+        res_head: Some(format!("HTTP/1.1 {status} X\r\n\r\n").into_bytes()),
+        ..flow("a.test", body.to_vec())
+    };
+    sink.submit(with("/s.css", 200, b"old"));
+    sink.submit(with("/s.css", 200, b"new"));
+    sink.submit(with("/s.css", 500, b"err"));
+    sink.submit(with("/s.css", 304, b""));
+    sink.submit(NewFlow { method: "POST".into(), ..with("/p", 200, b"post") });
+    sink.submit(with("http://a.test/abs", 404, b"nf"));
+    drop(sink);
+    let reader = project.reader().unwrap();
+    wait_for(&reader, 6);
+
+    // 別プロセスから読むときと同じく、案件を開かずに読む
+    let ro = Project::open_reader(&dir).unwrap();
+    let body = |targets: &[&str]| ro.recorded_response("https", "a.test", 443, targets).unwrap().map(|(_, b)| b);
+    assert_eq!(body(&["/s.css"]).as_deref(), Some(&b"new"[..]));
+    assert_eq!(body(&["/x", "http://a.test/abs"]).as_deref(), Some(&b"nf"[..]));
+    assert_eq!(body(&["/p"]), None);
+    assert!(ro.recorded_response("https", "a.test", 8443, &["/s.css"]).unwrap().is_none());
+    assert!(Project::open_reader(tmp.path()).is_err());
 }

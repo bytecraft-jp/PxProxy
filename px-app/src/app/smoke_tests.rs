@@ -139,6 +139,14 @@ fn every_tab_renders_recorded_traffic() {
     h.get_by_label("▶ プロキシ開始").click();
     h.run_steps(3);
     assert!(has_label(&h, "● 待受中"));
+    h.get_by_label("ブラウザ起動").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "Chrome") && has_label(&h, "Edge（一時）"));
+    h.get_by_label("プロファイル管理・ブラウザ設定…").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "設定を保存") && has_label(&h, "開始 URL"));
+    h.get_by_label("設定を閉じる").click();
+    h.run_steps(3);
     assert!(!has_label(&h, "新しい接続は受け付けません"));
     h.get_by_label("■ プロキシ停止").click();
     h.run_steps(3);

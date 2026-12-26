@@ -1,35 +1,28 @@
-//! エンコード / デコード（Base64・URL・HTML エンティティ・Hex・Unicode エスケープ・JWT）。
+//! エンコード / デコード（Base64・URL・HTML エンティティ・HTML 数値文字参照（16進）・Unicode エスケープ・JWT）。
 
 pub use px_store::codec::{base64_decode, base64_encode, url_decode, url_encode};
 
-use crate::display_format;
+use std::fmt::Write;
 use crate::pretty_print;
 
 /// 変換結果。UTF-8 として読めないものは Binary。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
     Text(String),
-    Binary(Vec<u8>),
+    Binary(usize),
 }
 
 impl Output {
     fn from_bytes(bytes: Vec<u8>) -> Self {
-        String::from_utf8(bytes).map_or_else(|e| Self::Binary(e.into_bytes()), Self::Text)
+        String::from_utf8(bytes).map_or_else(|e| Self::Binary(e.as_bytes().len()), Self::Text)
     }
 }
-
-/// 表示用の上限
-const MAX_BINARY_SHOWN: usize = 4096;
 
 impl std::fmt::Display for Output {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Text(s) => f.write_str(s),
-            Self::Binary(b) => {
-                let mut s = format!("[バイナリ {} bytes]\n", b.len());
-                display_format::hexdump(&mut s, &b[..b.len().min(MAX_BINARY_SHOWN)]);
-                f.write_str(&s)
-            }
+            Self::Binary(len) => write!(f, "[バイナリ {len} bytes]"),
         }
     }
 }
@@ -41,7 +34,6 @@ pub fn decode_all(input: &str) -> Vec<(&'static str, Option<Output>)> {
         ("URL", (input.contains(['%', '+'])).then(|| Output::from_bytes(url_decode(input.as_bytes()))).and_then(changed)),
         ("Base64", base64_decode(input).map(Output::from_bytes)),
         ("HTML エンティティ", input.contains('&').then(|| Output::Text(html_decode(input))).and_then(changed)),
-        ("Hex", hex_decode(input).map(Output::from_bytes)),
         ("Unicode エスケープ", input.contains('\\').then(|| unicode_unescape(input)).flatten().map(Output::Text).and_then(changed)),
         ("JWT", jwt_decode(input).map(Output::Text)),
     ]
@@ -54,7 +46,7 @@ pub fn encode_all(input: &str) -> Vec<(&'static str, String)> {
         ("Base64", base64_encode(input.as_bytes(), false)),
         ("Base64URL", base64_encode(input.as_bytes(), true)),
         ("HTML エンティティ", html_encode(input)),
-        ("Hex", input.bytes().map(|b| format!("{b:02x}")).collect()),
+        ("HTML 数値文字参照（16進）", html_hex_encode(input)),
         ("Unicode エスケープ", unicode_escape(input)),
     ]
 }
@@ -130,6 +122,14 @@ pub fn html_encode(s: &str) -> String {
     out
 }
 
+pub fn html_hex_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 6);
+    for c in s.chars() {
+        write!(out, "&#x{:x};", c as u32).unwrap();
+    }
+    out
+}
+
 // ---- Hex ------------------------------------------------------------------
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -189,18 +189,11 @@ pub fn unicode_unescape(s: &str) -> Option<String> {
     high.is_none().then_some(out)
 }
 
-/// ASCII 以外を `\uXXXX`（BMP 外はサロゲートペア）にする。
+/// ASCII を含む全ての文字を UTF-16 のコード単位ごとにエスケープする。
 pub fn unicode_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii() {
-            out.push(c);
-        } else {
-            let mut buf = [0u16; 2];
-            for u in c.encode_utf16(&mut buf) {
-                out.push_str(&format!("\\u{u:04x}"));
-            }
-        }
+    let mut out = String::with_capacity(s.len() * 6);
+    for u in s.encode_utf16() {
+        write!(out, "\\u{u:04x}").unwrap();
     }
     out
 }
@@ -226,6 +219,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn web_codec_rows() {
+        assert!(encode_all("1").iter().all(|(name, _)| *name != "Hex"));
+        assert!(decode_all("31").iter().all(|(name, _)| *name != "Hex"));
+        assert_eq!(Output::from_bytes(vec![0xff]).to_string(), "[バイナリ 1 bytes]");
+    }
+
+    #[test]
     fn html_codec() {
         assert_eq!(html_decode("&lt;a&gt; &amp;amp; &#39;&#x3042;&unknown; & x"), "<a> &amp; 'あ&unknown; & x");
         assert_eq!(html_encode("<a href=\"x\">'&"), "&lt;a href=&quot;x&quot;&gt;&#39;&amp;");
@@ -238,7 +238,11 @@ mod tests {
         assert!(hex_decode("abc").is_none());
         assert_eq!(unicode_unescape(r"\u3042\ud83d\ude00\x41\n\u{1F600}").unwrap(), "\u{3042}\u{1F600}A\n\u{1F600}");
         assert!(unicode_unescape(r"\ud83d").is_none(), "lone surrogate");
-        assert_eq!(unicode_escape("a\u{3042}\u{1F600}"), r"a\u3042\ud83d\ude00");
+        let sample = "1 Aあ😀";
+        assert_eq!(unicode_escape(sample), r"\u0031\u0020\u0041\u3042\ud83d\ude00");
+        assert_eq!(unicode_unescape(&unicode_escape(sample)).as_deref(), Some(sample));
+        assert_eq!(html_hex_encode(sample), "&#x31;&#x20;&#x41;&#x3042;&#x1f600;");
+        assert_eq!(html_decode(&html_hex_encode(sample)), sample);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use crate::text_codec as codec;
 
-const STEPS: [&str; 13] = ["URL 復号","Base64 復号","HTML 復号","Hex 復号","Unicode 復号","Shift_JIS → UTF-8",
-    "EUC-JP → UTF-8","UNIX 秒 → UTC","UNIX ミリ秒 → UTC","URL 符号化","Base64 符号化","Hex 符号化","Unicode 符号化"];
+const STEPS: [&str; 12] = ["URL 復号","Base64 復号","HTML 復号","Unicode 復号","Shift_JIS → UTF-8",
+    "EUC-JP → UTF-8","UNIX 秒 → UTC","UNIX ミリ秒 → UTC","URL 符号化","Base64 符号化","Unicode 符号化",
+    "HTML 数値文字参照（16進）"];
 
 fn apply(step: usize, b: &[u8]) -> Option<Vec<u8>> {
     let text = || std::str::from_utf8(b).ok();
@@ -9,21 +10,20 @@ fn apply(step: usize, b: &[u8]) -> Option<Vec<u8>> {
         0 => codec::url_decode(b),
         1 => codec::base64_decode(text()?)?,
         2 => codec::html_decode(text()?).into_bytes(),
-        3 => codec::hex_decode(text()?)?,
-        4 => codec::unicode_unescape(text()?)?.into_bytes(),
-        5|6 => {
-            let encoding = if step == 5 { encoding_rs::SHIFT_JIS } else { encoding_rs::EUC_JP };
+        3 => codec::unicode_unescape(text()?)?.into_bytes(),
+        4|5 => {
+            let encoding = if step == 4 { encoding_rs::SHIFT_JIS } else { encoding_rs::EUC_JP };
             encoding.decode_without_bom_handling_and_without_replacement(b)?.into_owned().into_bytes()
         }
-        7|8 => {
+        6|7 => {
             let t: i64 = text()?.trim().parse().ok()?;
-            let nanos = i128::from(t) * if step == 7 { 1_000_000_000 } else { 1_000_000 };
+            let nanos = i128::from(t) * if step == 6 { 1_000_000_000 } else { 1_000_000 };
             time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()?.to_string().into_bytes()
         }
-        9 => codec::url_encode(b,false).into_bytes(),
-        10 => codec::base64_encode(b,false).into_bytes(),
-        11 => b.iter().map(|v| format!("{v:02x}")).collect::<String>().into_bytes(),
-        12 => codec::unicode_escape(text()?).into_bytes(),
+        8 => codec::url_encode(b,false).into_bytes(),
+        9 => codec::base64_encode(b,false).into_bytes(),
+        10 => codec::unicode_escape(text()?).into_bytes(),
+        11 => codec::html_hex_encode(text()?).into_bytes(),
         _ => return None,
     })
 }
@@ -52,11 +52,10 @@ impl Pipeline {
                 break;
             };
             bytes = next;
-            let out = std::str::from_utf8(&bytes).map_or_else(|_| {
-                let mut s = String::new();
-                crate::display_format::hexdump(&mut s, &bytes[..bytes.len().min(4096)]);
-                s
-            }, |s| px_store::truncate_str(s,super::MAX_CODEC_SHOWN).to_string());
+            let out = std::str::from_utf8(&bytes).map_or_else(
+                |_| codec::Output::Binary(bytes.len()).to_string(),
+                |s| px_store::truncate_str(s,super::MAX_CODEC_SHOWN).to_string(),
+            );
             self.outputs.push(out);
         }
     }
@@ -72,7 +71,7 @@ impl Pipeline {
                 });
                 if ui.button("クリア").clicked() { self.steps.clear(); }
                 if ui.button("URL → Base64").clicked() { self.steps = vec![0,1]; }
-                if ui.button("Hex → Shift_JIS").clicked() { self.steps = vec![3,5]; }
+                if ui.button("URL → Shift_JIS").clicked() { self.steps = vec![0,4]; }
             });
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(140.).hint_text("プリセット名"));
@@ -101,16 +100,16 @@ impl Pipeline {
                 });
                 ui.monospace(out);
             }
-            ui.weak("各段の表示上限はテキスト 64 KiB、バイナリ 4 KiB");
+            ui.weak("各段のテキストは最大 64 KiB、バイナリはサイズのみ表示");
         });
     }
 }
 
 #[test]
 fn preserves_intermediate_bytes() {
-    let mut p = Pipeline { steps:vec![3,5], ..Default::default() };
-    p.run("82a0");
-    assert_eq!(p.outputs[1],"あ");
+    let mut p = Pipeline { steps:vec![0,4], ..Default::default() };
+    p.run("%82%A0");
+    assert_eq!(p.outputs,["[バイナリ 2 bytes]", "あ"]);
     p.steps = vec![0,1];
     p.run("YQ%3D%3D");
     assert_eq!(p.outputs,["YQ==","a"]);

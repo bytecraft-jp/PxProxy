@@ -14,5 +14,10 @@ lto = "thin"
 codegen-units = 16
 incremental = true
 
+# 開発・テスト時のディスク使用量を抑える（test は dev を継承）
+[profile.dev]
+debug = 0
+incremental = false
+
 [profile.dev.package."*"]
 opt-level = 2

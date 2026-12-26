@@ -3,6 +3,7 @@
 //! 書き出しでは、Body は Content-Encoding を展開して `content.text` に入れる（UTF-8 でなければ base64）。
 //! 取り込みでは、HAR の Body は展開済みなので、展開できない Content-Encoding ヘッダは外して記録する。
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use serde_json::{Map, Value, json};
@@ -20,7 +21,8 @@ use crate::writer::FlowSink;
 use crate::{Result, StoreError};
 
 /// `ids` の通信を HAR として `out` に書く。TLS パススルーは中身が無いので含めない。書いた件数を返す。
-pub(crate) fn write(reader: &Reader, ids: &[i64], out: impl Write, progress: Progress<'_>) -> Result<usize> {
+pub(crate) fn write(reader: &Reader, ids: &[i64], out: impl Write, progress: Progress<'_>, overview: bool) -> Result<usize> {
+    let mut aliases = overview.then(Overview::default);
     let mut out = std::io::BufWriter::new(out);
     write!(
         out,
@@ -33,14 +35,17 @@ pub(crate) fn write(reader: &Reader, ids: &[i64], out: impl Write, progress: Pro
         if !progress(i as u64, total) {
             return Err(StoreError::Cancelled);
         }
-        let Some(d) = reader.detail(*id)? else { continue };
+        let Some(d) = (if overview { reader.analysis_detail(*id, false, false)? } else { reader.detail(*id)? }) else { continue };
         if d.summary.source == FlowSource::Tunnel {
             continue;
         }
         if written > 0 {
             out.write_all(b",")?;
         }
-        let mut value = entry(&d);
+        let mut value = match &mut aliases {
+            Some(a) => a.entry(&d),
+            None => entry(&d),
+        };
         if d.summary.source == FlowSource::Import {
             let [req,res] = reader.har_http2(*id)?;
             if req { value["request"]["httpVersion"] = json!("HTTP/2"); }
@@ -86,6 +91,56 @@ pub(crate) fn import(src: &[u8], sink: &FlowSink, progress: Progress<'_>) -> Res
 }
 
 // ---- 書き出し --------------------------------------------------------------
+
+#[derive(Default)]
+struct Overview {
+    hosts: HashMap<(String, u16), usize>,
+    paths: HashMap<(usize, String), usize>,
+    first_us: Option<i64>,
+}
+
+impl Overview {
+    // 通常の HAR から項目を削る方式では、新しい項目から情報が漏れる。許可した値だけで作る。
+    fn entry(&mut self, d: &FlowDetail) -> Value {
+        let s = &d.summary;
+        let next = self.hosts.len() + 1;
+        let host = *self.hosts.entry((s.host.to_ascii_lowercase(), s.port)).or_insert(next);
+        let path = s.target.split(['?', '#']).next().unwrap_or_default();
+        let next = self.paths.len() + 1;
+        let route = self.paths.entry((host, path.to_owned())).or_insert(next);
+        let scheme = if s.scheme.eq_ignore_ascii_case("https") { "https" } else { "http" };
+        let method = match s.method.as_str() {
+            m @ ("GET" | "POST" | "PUT" | "HEAD" | "OPTIONS" | "PATCH" | "DELETE" | "CONNECT" | "TRACE") => m,
+            _ => "OTHER",
+        };
+        let version = |v: &str| match v {
+            "HTTP/1.0" => "HTTP/1.0",
+            "HTTP/1.1" => "HTTP/1.1",
+            _ => "",
+        };
+        let req = version(start_line(&String::from_utf8_lossy(&d.req_head)).2);
+        let res = d.res_head.as_ref().map_or("", |h| version(start_line(&String::from_utf8_lossy(h)).0));
+        let offset = s.started_at_us.saturating_sub(*self.first_us.get_or_insert(s.started_at_us));
+        json!({
+            "_pxproxy": {"overview": true},
+            "startedDateTime": iso_time(946_684_800_000_000_i64.saturating_add(offset)),
+            "time": ms(s.duration_us),
+            "timings": timings(d.timing.as_ref(), s.duration_us),
+            "cache": {},
+            "request": {
+                "method": method, "url": format!("{scheme}://host-{host}.invalid/path-{route}"),
+                "httpVersion": req, "headers": [], "cookies": [], "queryString": [],
+                "headersSize": -1, "bodySize": s.req_body_len,
+            },
+            "response": {
+                "status": s.status.unwrap_or(0), "statusText": "", "httpVersion": res,
+                "headers": [], "cookies": [], "redirectURL": "", "headersSize": -1,
+                "bodySize": if d.res_head.is_some() { s.res_body_len } else { -1 },
+                "content": {"size": 0, "mimeType": ""},
+            },
+        })
+    }
+}
 
 fn entry(d: &FlowDetail) -> Value {
     let s = &d.summary;

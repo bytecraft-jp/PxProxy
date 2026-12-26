@@ -26,6 +26,15 @@ pub struct ImagePreview {
     pub size: Option<(u32, u32)>,
 }
 
+/// 画面表示（別ウィンドウ）用の HTML。
+#[derive(Clone)]
+pub struct HtmlBody {
+    /// Content-Type ヘッダの値（charset を含む）
+    pub content_type: String,
+    /// Content-Encoding を展開した Body
+    pub bytes: Arc<[u8]>,
+}
+
 /// Body のハイライト・整形の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Syntax {
@@ -52,6 +61,8 @@ pub struct RenderedMessage {
     /// 整形表示のハイライト種別（GraphQL のリクエスト・Protobuf は Raw と異なる）
     pub pretty_syntax: Syntax,
     pub image: Option<ImagePreview>,
+    /// Body が HTML なら画面表示用の Body
+    pub html: Option<HtmlBody>,
 }
 
 impl RenderedMessage {
@@ -65,6 +76,7 @@ impl RenderedMessage {
             pretty: None,
             pretty_syntax: Syntax::Plain,
             image: None,
+            html: None,
         }
     }
 
@@ -127,7 +139,12 @@ pub fn render_message(head: &[u8], body: &[u8], uri_key: &str) -> RenderedMessag
         None => (utf8.and_then(|b| prettify(syntax, b).filter(|p| p != b)), syntax),
     };
     let pretty = pretty.map(|p| with_head(&text[..body_start], &p));
-    RenderedMessage { head: head_text, text, body_start, syntax, pretty, pretty_syntax, image }
+    let html = (syntax == Syntax::Html).then(|| HtmlBody {
+        // 中身から HTML と判定した場合（text/plain など）は text/html として表示する
+        content_type: header_value(&head_text, "content-type").filter(|v| v.to_ascii_lowercase().contains("html")).unwrap_or("text/html").to_string(),
+        bytes: Arc::from(&*body),
+    });
+    RenderedMessage { head: head_text, text, body_start, syntax, pretty, pretty_syntax, image, html }
 }
 
 /// ヘッダ（と注記）の後に整形した Body を付ける。長すぎる分は省略する。

@@ -222,6 +222,24 @@ impl Reader {
         }))
     }
 
+    /// 記録からの画面表示用: 接続先と、いずれかのリクエストターゲットが一致する GET のレスポンス（ヘッド, Body）。
+    /// 2xx を優先して新しいものを選ぶ。304 と応答の無いものは除く。
+    pub fn recorded_response(&self, scheme: &str, host: &str, port: u16, targets: &[&str]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let mut best: Option<(bool, i64)> = None;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, status BETWEEN 200 AND 299 FROM flows
+             WHERE host = ?1 AND port = ?2 AND scheme = ?3 AND target = ?4 AND method = 'GET'
+               AND res_head IS NOT NULL AND status IS NOT NULL AND status <> 304
+             ORDER BY status BETWEEN 200 AND 299 DESC, id DESC LIMIT 1",
+        )?;
+        for target in targets {
+            let found = stmt.query_row(rusqlite::params![host, port, scheme, target], |r| Ok((r.get::<_, bool>(1)?, r.get::<_, i64>(0)?))).optional()?;
+            best = best.max(found);
+        }
+        let Some((_, id)) = best else { return Ok(None) };
+        Ok(self.read_detail(id, false, true, false)?.and_then(|d| Some((d.res_head?, d.res_body))))
+    }
+
     /// サイトマップ用: `after` より大きい ID のフローの接続先とパス。
     /// TLS パススルーは含めない。`in_scope_only` なら診断対象のものだけ。
     pub fn site_rows_after(&self, after: i64, in_scope_only: bool) -> Result<Vec<SiteRow>> {

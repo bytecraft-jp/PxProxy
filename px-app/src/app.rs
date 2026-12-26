@@ -1,5 +1,6 @@
 mod access_check_tab;
 mod active_check_tab;
+mod browser;
 mod codec_window;
 mod comparer_tab;
 mod analysis;
@@ -101,6 +102,7 @@ pub struct PxApp {
     proxy_ctx: Arc<ProxyContext>,
     proxy: Option<ProxyServer>,
     listen_addr: String,
+    browsers: browser::Launcher,
 
     project: Option<Project>,
     reader: Option<Reader>,
@@ -168,6 +170,7 @@ impl PxApp {
             proxy_ctx: ctx,
             proxy: None,
             listen_addr: "127.0.0.1:8080".into(),
+            browsers: Default::default(),
             project: None,
             reader: None,
             store_changed: Arc::new(AtomicBool::new(false)),
@@ -406,6 +409,7 @@ impl eframe::App for PxApp {
             });
         }
         self.new_project_window(&ctx);
+        self.browser_window(&ctx);
         self.codec_window(&ctx);
         self.delete_confirm_window(&ctx);
         self.save_filter(false);

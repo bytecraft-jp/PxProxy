@@ -142,6 +142,10 @@ impl PxApp {
 
     /// `ids` の通信を HAR に書き出す。
     pub(super) fn menu_export_har(&mut self, ids: Vec<i64>) {
+        self.save_har(ids, false);
+    }
+
+    pub(super) fn save_har(&mut self, ids: Vec<i64>, overview: bool) {
         if self.task_running() {
             return;
         }
@@ -150,13 +154,17 @@ impl PxApp {
             self.status_message = "書き出す通信がありません".into();
             return;
         }
-        let name = format!("{}.har", project.manifest().name);
+        let name = if overview { "overview.har".to_owned() } else { format!("{}.har", project.manifest().name) };
+        let title = if overview { "概要 HAR に保存（ホスト・パスは仮名、本文・ヘッダーなし）" } else { "HAR にエクスポート" };
         let dir = project.dir().to_path_buf();
         if let Some(dest) =
-            rfd::FileDialog::new().set_title("HAR にエクスポート").set_file_name(name).add_filter("HAR", &["har", "json"]).save_file()
+            rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter("HAR", &["har", "json"]).save_file()
         {
             let d = dest.clone();
-            self.start_task(TaskKind::ExportHar { dest }, move |p| Project::export_har(&dir, &ids, &d, p));
+            self.start_task(TaskKind::ExportHar { dest }, move |p| {
+                if overview { Project::export_overview_har(&dir, &ids, &d, p) }
+                else { Project::export_har(&dir, &ids, &d, p) }
+            });
         }
     }
 

@@ -45,14 +45,15 @@ impl Recorder {
         let req_head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {UA}\r\n{req_headers}{len}\r\n");
         let res_body = res_body.as_ref();
         let res_len = if res_body.is_empty() { String::new() } else { format!("Content-Length: {}\r\n", res_body.len()) };
+        let started_at_us = START_US + n * 730_000 + (n * n * 7_919 % 400_000);
+        let time = time::OffsetDateTime::from_unix_timestamp(started_at_us / 1_000_000).unwrap();
         let res_head = format!(
-            "HTTP/1.1 {status} {}\r\nDate: Thu, 08 Oct 2026 01:14:{:02} GMT\r\n{res_headers}{res_len}\r\n",
-            reason(status),
-            (56 + n) % 60
+            "HTTP/1.1 {status} {}\r\nDate: Thu, 08 Oct 2026 {:02}:{:02}:{:02} GMT\r\n{res_headers}{res_len}\r\n",
+            reason(status), time.hour(), time.minute(), time.second()
         );
         self.flows.push(NewFlow {
             source: FlowSource::Proxy,
-            started_at_us: START_US + n * 730_000 + (n * n * 7_919 % 400_000),
+            started_at_us,
             duration_us: 18_000 + (n * 37_123 % 260_000),
             scheme: "https".into(),
             host: host.into(),
@@ -159,7 +160,7 @@ fn shop_flows() -> Vec<NewFlow> {
     r.add(
         SHOP,
         "GET",
-        "/search?q=%27+OR+1%3D1--",
+        "/search?q=books",
         &format!("Accept: text/html\r\n{cookie}"),
         "",
         500,
@@ -168,6 +169,8 @@ fn shop_flows() -> Vec<NewFlow> {
     );
     r.add("analytics.example.net", "POST", "/collect", "Content-Type: text/plain\r\nOrigin: https://shop.example.com\r\n", r#"{"event":"page_view","path":"/cart"}"#, 204, "Access-Control-Allow-Origin: *\r\n", b"");
     r.add(SHOP, "GET", "/ws/notifications", "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "", 101, "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", b"");
+    r.add(SHOP, "PATCH", "/api/cart/items/42", &format!("Accept: application/json\r\nContent-Type: application/json\r\n{cookie}"), r#"{"quantity":2}"#, 204, "", "");
+    r.add(SHOP, "GET", "/api/cart", &format!("{accept_json}{cookie}"), "", 200, json_res, r#"{"items":[{"product_id":42,"name":"Rust プログラミング入門","quantity":2,"price":3520}],"subtotal":7040,"shipping":0}"#);
     r.flows
 }
 
@@ -226,6 +229,12 @@ fn save(h: &mut Harness<'_, PxApp>, out: &Path, name: &str) {
     image.save(out.join(name)).unwrap();
 }
 
+fn click(h: &mut Harness<'_, PxApp>, label: &str) {
+    h.get_by_label(label).click();
+    h.run_steps(5);
+    h.remove_cursor();
+}
+
 #[test]
 #[ignore = "README の画像を作り直すときだけ動かす"]
 fn readme_screenshots() {
@@ -240,7 +249,8 @@ fn readme_screenshots() {
     record(&dir);
 
     let opts = crate::launch_options::LaunchOptions { project: Some(dir), ..Default::default() };
-    let mut h = Harness::builder().with_size([1440.0, 960.0]).build_eframe(|cc| {
+    // Web 掲載時に縮小しても文字を読み取れるよう、高解像度で描画する。
+    let mut h = Harness::builder().with_size([1440.0, 960.0]).with_pixels_per_point(1.5).build_eframe(|cc| {
         crate::fonts::install(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let mut app = PxApp::new(cc.egui_ctx.clone(), opts).expect("アプリを起動できる");
@@ -272,12 +282,90 @@ fn readme_screenshots() {
     idle(&mut h);
     save(&mut h, &out, "findings.png");
 
-    // Comparer: 1 ページ目と 2 ページ目の Response
-    h.state_mut().send_to_comparer(7);
-    h.state_mut().send_to_comparer(8);
+    // データ比較: カートの数量変更前後の応答
+    h.state_mut().send_to_comparer(11);
+    h.state_mut().send_to_comparer(19);
     h.state_mut().tab = Tab::Comparer;
     settle(&mut h, "差分");
     save(&mut h, &out, "comparer.png");
+
+    h.state_mut().tab = Tab::Endpoints;
+    h.state_mut().select_flow(19);
+    settle(&mut h, "網羅状況");
+    h.query_by_label("/api/cart").unwrap().click();
+    h.run_steps(5);
+    h.remove_cursor();
+    idle(&mut h);
+    save(&mut h, &out, "endpoints.png");
+
+    h.state_mut().tab = Tab::SiteMap;
+    h.state_mut().status_message.clear();
+    h.state_mut().select_flow(7);
+    settle(&mut h, "すべて開く");
+    click(&mut h, "すべて開く");
+    idle(&mut h);
+    save(&mut h, &out, "sitemap.png");
+
+    h.state_mut().tab = Tab::Analysis;
+    settle(&mut h, "横断検索");
+    click(&mut h, "タイムライン");
+    let count = h.state().history.ids.len();
+    click(&mut h, &format!("▶ 条件に一致する {count} 件を分析"));
+    settle(&mut h, &format!("タイムライン  ({count})"));
+    save(&mut h, &out, "timeline.png");
+
+    click(&mut h, "通信の構造");
+    click(&mut h, "JSON ツリー");
+    click(&mut h, "items  [ 3 ]");
+    for i in 0..3 {
+        idle(&mut h);
+        click(&mut h, &format!("{i}  {{ 5 }}"));
+    }
+    idle(&mut h);
+    save(&mut h, &out, "json-tree.png");
+
+    h.state_mut().tab = Tab::History;
+    h.state_mut().history.filter.text = "/ws/".into();
+    idle(&mut h);
+    h.state_mut().select_flow(17);
+    settle(&mut h, "メッセージ 3 / 3 件");
+    click(&mut h, r#"{"type":"cart","subtotal":3520}"#);
+    idle(&mut h);
+    save(&mut h, &out, "websocket.png");
+
+    // 商品一覧の一時停止をアプリ内のダミーサーバで再現する。
+    let mut settings = h.state().settings.clone();
+    settings.mock_servers = vec![px_proxy::MockServer {
+        host: SHOP.into(),
+        routes: vec![
+            px_proxy::MockRoute {
+                path: "/api/products".into(),
+                methods: "GET".into(),
+                status: 503,
+                content_type: "application/json".into(),
+                headers: "Retry-After: 60".into(),
+                body: r#"{
+  "code": "MAINTENANCE",
+  "message": "商品一覧はメンテナンス中です。しばらくお待ちください。"
+}"#.into(),
+                ..Default::default()
+            },
+            px_proxy::MockRoute { body: "<h1>Example Shop</h1>".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    }];
+    h.state_mut().apply_settings(settings);
+    assert!(h.state().settings_error.is_none());
+    h.state_mut().tab = Tab::Mock;
+    idle(&mut h);
+    save(&mut h, &out, "mock.png");
+
+    h.state_mut().send_to_repeater(7);
+    settle(&mut h, "パラメータ表");
+    click(&mut h, "▶ 送信");
+    settle(&mut h, "503");
+    idle(&mut h);
+    save(&mut h, &out, "repeater.png");
 
     std::env::set_current_dir(env!("CARGO_MANIFEST_DIR")).unwrap();
 }

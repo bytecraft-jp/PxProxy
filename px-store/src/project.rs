@@ -132,6 +132,15 @@ impl Project {
         Reader::open(&self.dir.join(DB_FILE), self.dir.join(BODIES_DIR))
     }
 
+    /// 案件を開かずに（writer を起動せずに）読み取り専用で読む。別プロセスから、開いている案件を読むときに使う。
+    pub fn open_reader(dir: impl AsRef<Path>) -> Result<Reader> {
+        let dir = dir.as_ref();
+        if !Self::is_project_dir(dir) {
+            return Err(StoreError::Invalid(format!("not a project: {}", dir.display())));
+        }
+        Reader::open(&dir.join(DB_FILE), dir.join(BODIES_DIR))
+    }
+
     /// 書き込みを全て反映して閉じる。外部に渡した FlowSink は先に drop しておくこと。
     pub fn close(mut self) {
         self.writer.close();
@@ -159,8 +168,17 @@ impl Project {
     /// `ids` の通信を HAR に書き出す（TLS パススルーは除く）。書いた件数を返す。
     /// `Project` を借りないので別スレッドから呼べる。失敗・中止時は書きかけのファイルを消す。
     pub fn export_har(dir: &Path, ids: &[i64], dest: &Path, progress: Progress<'_>) -> Result<usize> {
+        Self::write_har(dir, ids, dest, progress, false)
+    }
+
+    /// ホスト・パスを仮名化し、通信の概要だけを HAR に保存する。
+    pub fn export_overview_har(dir: &Path, ids: &[i64], dest: &Path, progress: Progress<'_>) -> Result<usize> {
+        Self::write_har(dir, ids, dest, progress, true)
+    }
+
+    fn write_har(dir: &Path, ids: &[i64], dest: &Path, progress: Progress<'_>, overview: bool) -> Result<usize> {
         let reader = Reader::open(&dir.join(DB_FILE), dir.join(BODIES_DIR))?;
-        let result = fs::File::create(dest).map_err(StoreError::from).and_then(|f| har::write(&reader, ids, f, progress));
+        let result = fs::File::create(dest).map_err(StoreError::from).and_then(|f| har::write(&reader, ids, f, progress, overview));
         if result.is_err() {
             let _ = fs::remove_file(dest);
         }
