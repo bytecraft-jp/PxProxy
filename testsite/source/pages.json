@@ -1,0 +1,21 @@
+[
+  {"path":"/api/token","group":"パッシブチェック","expect":"推測しやすい秘密鍵・exp なし・機密らしい項目","link":"/api/token"},
+  {"path":"/api/token-none","group":"パッシブチェック","expect":"署名アルゴリズムが none","link":"/api/token-none"},
+  {"path":"/cookies","group":"パッシブチェック","expect":"HttpOnly / SameSite なし・シリアライズされたオブジェクト・キャッシュ","link":"/cookies"},
+  {"path":"/leaks","group":"パッシブチェック","expect":"秘密情報・HTML コメント・内部 IP / ホスト名","link":"/leaks"},
+  {"path":"/error","group":"パッシブチェック","expect":"エラーメッセージの露出","link":"/error"},
+  {"path":"/json-as-html","group":"パッシブチェック","expect":"JSON を text/html で返している","link":"/json-as-html"},
+  {"path":"/files/","group":"パッシブチェック","expect":"ディレクトリ一覧","link":"/files/"},
+  {"path":"/reset-mail","group":"パッシブチェック","expect":"URL に機密らしきパラメータ","link":"/reset-mail?token=dummy-token"},
+  {"path":"/static/app.js","group":"パッシブチェック","expect":"ソースマップの公開","link":"/static/app.js"},
+  {"path":"/static/app.js.map","group":"パッシブチェック","expect":"ソースマップの公開","link":"/static/app.js.map"},
+  {"path":"/graphql","group":"パッシブチェック","expect":"イントロスペクションが有効","link":"/graphql"},
+  {"path":"/basic","group":"パッシブチェック","expect":"Basic 認証を平文 HTTP で送信","link":"/basic"},
+  {"path":"/methods","group":"パッシブチェック","expect":"危険な HTTP メソッドを許可","link":"/methods"},
+  {"path":"/.env","group":"隠しファイル","expect":"隠しファイルのチェックで「要確認」","link":"/.env"},
+  {"path":"/.git/HEAD","group":"隠しファイル","expect":"隠しファイルのチェックで「要確認」","link":"/.git/HEAD"},
+  {"path":"/.git/config","group":"隠しファイル","expect":"隠しファイルのチェックで「要確認」","link":"/.git/config"},
+  {"path":"/phpinfo.php","group":"隠しファイル","expect":"隠しファイルのチェックで「要確認」","link":"/phpinfo.php"},
+  {"path":"/actuator/env","group":"隠しファイル","expect":"隠しファイルのチェックで「要確認」","link":"/actuator/env"},
+  {"path":"/admin","group":"隠しファイル","expect":"隠しファイルのチェックで「要確認」","link":"/admin"}
+]
