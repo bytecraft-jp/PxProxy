@@ -1,4 +1,4 @@
-use super::{Mode, search::Matcher};
+use super::{Mode, script_api, search::Matcher};
 use super::super::structure;
 use px_store::{Reader, header_value, truncate_str};
 use std::collections::{BTreeMap, HashMap};
@@ -75,7 +75,9 @@ pub(super) fn scan(reader: &Reader, ids: &[i64], mode: Mode, by: usize, matcher:
     let mut out = Report::default();
     let mut links = Links::default();
     let request = matcher.as_ref().is_some_and(|m| m.fields[2]);
-    let response = matcher.as_ref().is_some_and(|m| m.fields[4]) || (mode == Mode::Groups && !matches!(by,3|4));
+    let response = matcher.as_ref().is_some_and(|m| m.fields[4]) || (mode == Mode::Groups && !matches!(by,3|4)) || mode == Mode::ScriptApi;
+    let recorded = if mode == Mode::ScriptApi { script_api::Recorded::load(reader)? } else { Default::default() };
+    let mut listed = std::collections::HashSet::new();
     for &id in ids {
         if stop.load(Ordering::Relaxed) { return Err("中止".into()); }
         let Some(d) = reader.analysis_detail(id,request,response).map_err(|e| e.to_string())? else { out.skipped += 1; continue };
@@ -122,6 +124,16 @@ pub(super) fn scan(reader: &Reader, ids: &[i64], mode: Mode, by: usize, matcher:
                             out.rows.push(Row { id, label: label.clone(), info, at: s.started_at_us, duration:0, parent:None });
                         }
                     }
+                }
+                continue;
+            }
+            Mode::ScriptApi => {
+                if !script_api::is_source(s.content_type.as_deref().unwrap_or(""), &s.target) { continue; }
+                for api in script_api::extract(&String::from_utf8_lossy(&decode(&res,&d.res_body))) {
+                    let Some((state, full)) = recorded.check(&url, &api.path) else { continue };
+                    if !listed.insert((api.method, full.clone())) { continue; }
+                    out.groups.entry(state.into()).or_default().push(out.rows.len());
+                    out.rows.push(Row { id, label: format!("{} {full}", api.method.unwrap_or("（メソッド不明）")), info: format!("{state}  #{id} に記載"), at: s.started_at_us, duration: 0, parent: None });
                 }
                 continue;
             }

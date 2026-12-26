@@ -2,6 +2,7 @@
 mod search;
 mod traffic;
 mod inspect;
+mod script_api;
 
 use super::PxApp;
 use egui::RichText;
@@ -9,10 +10,10 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
 use traffic::Report;
 
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
-enum Mode { #[default] Search, Groups, Timeline, Cookies, Inspect }
+enum Mode { #[default] Search, Groups, Timeline, Cookies, ScriptApi, Inspect }
 
-const MODES: [(Mode,&str);5] = [(Mode::Search,"横断検索"),(Mode::Groups,"応答グループ"),(Mode::Timeline,"タイムライン"),
-    (Mode::Cookies,"Cookie 履歴"),(Mode::Inspect,"通信の構造")];
+const MODES: [(Mode,&str);6] = [(Mode::Search,"横断検索"),(Mode::Groups,"応答グループ"),(Mode::Timeline,"タイムライン"),
+    (Mode::Cookies,"Cookie 履歴"),(Mode::ScriptApi,"JS の API"),(Mode::Inspect,"通信の構造")];
 const GROUPS: [&str;6] = ["本文一致","JSON 構造","HTML 構造","ステータス","Content-Type","本文サイズ"];
 
 struct Job {
@@ -101,6 +102,7 @@ fn mode_help(mode: Mode) -> &'static str {
         Mode::Groups => "応答の本文・構造・ステータスなどが同じ通信をグループにまとめます。",
         Mode::Timeline => "通信を時刻順に並べ、所要時間と、Referer・Location からの関連を表示します。",
         Mode::Cookies => "Cookie の送信と Set-Cookie を、ホストと名前ごとに時系列で並べます。",
+        Mode::ScriptApi => "JavaScript と HTML に書かれた API のパスを抜き出し、まだ記録に無いものを探します。",
         Mode::Inspect => "選んだ 1 件の通信の Query・JSON などの構造を表示します。ログや分析結果で行を選んでください。",
     }
 }
@@ -124,6 +126,7 @@ impl PxApp {
                 return;
             }
             Mode::Timeline => { ui.weak("関連は Referer・Location と記録順からの推定です。棒は記録開始からの位置と所要時間を表します。"); }
+            Mode::ScriptApi => { ui.weak("通信は送りません。「記録なし」は、書かれているのに一度も通信していないパスです。組み立てて作る URL は見つけられません。"); }
             Mode::Cookies => { ui.weak("ホストと名前で分類し、値はハッシュの先頭12桁で表示します。"); }
         }
         ui.horizontal_wrapped(|ui| {
@@ -283,6 +286,33 @@ fn cookie_history_groups_by_host_and_name_without_showing_values() {
     // 値は平文で出さず、識別子（ハッシュ）だけを出す
     assert!(report.rows.iter().all(|r| !r.info.contains("clientvalue") && !r.info.contains("serververy") && !r.info.contains("japanese")));
     assert!(report.rows.iter().all(|r| r.info.contains("値の識別子")));
+    drop(reader);
+    project.close();
+}
+
+#[test]
+fn script_api_lists_paths_that_were_never_requested() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("script.pxproj");
+    let project = px_store::Project::create(&path, None).unwrap();
+    let sink = project.sink();
+    let js = br#"fetch("/api/items/" + id); fetch("/api/orders/3"); fetch("/api/admin/users", { method: "POST" }); load("https://cdn.test/lib/x");"#;
+    for (target, head, body) in [
+        ("/app.js", "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\n\r\n", &js[..]),
+        ("/again.js", "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\n\r\n", &js[..]),
+        ("/api/orders/8", "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n", br#"{"next":"/api/hidden"}"#),
+    ] {
+        sink.submit(super::smoke_tests::flow("shop.test", target, 200, head, body));
+    }
+    drop(sink);
+    project.close();
+    let project = px_store::Project::open(&path, None).unwrap();
+    let reader = project.reader().unwrap();
+    let report = traffic::scan(&reader, &[1, 2, 3], Mode::ScriptApi, 0, None, &AtomicBool::new(false)).unwrap();
+    let labels = |key: &str| report.groups[key].iter().map(|&i| report.rows[i].label.split("shop.test").last().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(labels("記録あり"), ["/api/orders/3"]);
+    assert_eq!(labels("記録なし"), ["/api/items/", "/api/admin/users"]);
+    assert_eq!(report.rows.len(), 3, "同じ記述は 1 回だけ出し、JSON と外部のホストは対象外");
     drop(reader);
     project.close();
 }

@@ -559,6 +559,20 @@ fn every_tab_renders_recorded_traffic() {
     }
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().add_to_active_check(&[id]);
+    h.run_steps(3);
+    // 種類を選ぶと、その説明と設定に変わる。項目をすべて外すと始められない
+    h.get_by_label("値の改ざん").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "実際の注文・金額・権限が変わる可能性があります"));
+    h.get_by_label("入力値の解釈").click();
+    h.run_steps(3);
+    assert!(has_label(&h, "送信の回数はパラメータの数で変わります"));
+    for name in ["SQL", "テンプレート式", "OS コマンド", "ファイルのパス", "転送先", "応答ヘッダ"] {
+        h.get_by_label(name).click();
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+    assert!(has_label(&h, "② で調べる項目を選んでください"));
     h.state_mut().active_check.use_race(2, false);
     h.run_steps(3);
     assert!(has_label(&h, "登録 1 件"));

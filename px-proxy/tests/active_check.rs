@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex};
 
 use px_proxy::access_check::AccessTarget;
-use px_proxy::active_check::{self, CheckConfig, CheckKind, CheckRow, Finding};
-use px_proxy::http1::Conn;
+use px_proxy::active_check::{self, CheckConfig, CheckKind, CheckRow, Finding, Probe};
+use px_proxy::http1::{BodyKind, Conn};
 use px_proxy::{CertAuthority, Origin, ProjectSettings, ProxyContext, ScopeRule};
 use px_store::codec::url_decode;
 use px_store::{FlowSource, Project};
@@ -16,6 +16,22 @@ type Received = Arc<Mutex<Vec<String>>>;
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+/// 名前が `value` の商品を探す SQL の代わり。値を引用符で囲まずに / 囲んで埋め込んだときの解釈をまねる。None は構文エラー。
+fn like_sql(value: &str, number: bool) -> Option<String> {
+    let value = if number {
+        let (a, b) = value.split_once('-').unwrap_or((value, "0"));
+        (a.parse::<i64>().ok()? - b.parse::<i64>().ok()?).to_string()
+    } else {
+        // 連結と、引用符そのものを表す ''
+        value.replace("'||'", "").replace("''", "’")
+    };
+    match value.as_str() {
+        "5" | "apple" => Some("apple 100 yen from aomori".into()),
+        v if v.contains('\'') => None,
+        _ => Some("no items".into()),
+    }
 }
 
 fn normalize(s: &str) -> String {
@@ -34,9 +50,39 @@ async fn start(received: Received) -> Origin {
                 let mut conn = Conn::new(socket);
                 let head = conn.read_request_head().await.unwrap().unwrap();
                 received.lock().unwrap().push(format!("{} {}", head.method, head.target));
+                let sent_body = conn.read_body(BodyKind::for_request(&head).unwrap()).await.unwrap();
+                let sent_body = String::from_utf8(sent_body.decoded().to_vec()).unwrap();
+                if !sent_body.is_empty() {
+                    received.lock().unwrap().push(sent_body.clone());
+                }
                 let (path, query) = head.target.split_once('?').unwrap_or((&head.target, ""));
-                let q = query.strip_prefix("q=").map(|v| String::from_utf8(url_decode(v.as_bytes())).unwrap()).unwrap_or_default();
+                let q = query.strip_prefix("q=").map(|v| String::from_utf8_lossy(&url_decode(v.as_bytes())).into_owned()).unwrap_or_default();
+                let mut extra = String::new();
                 let (status, body) = match path {
+                    // 値を SQL に埋め込む。/item は数値、/silent はエラーを隠す
+                    "/item" | "/find" | "/silent" => match like_sql(&q, path == "/item") {
+                        Some(found) => ("200 OK", found),
+                        None if path == "/silent" => ("200 OK", "no items".into()),
+                        None => ("500 Internal Server Error", "SQL syntax error".into()),
+                    },
+                    // 値をデータとしてだけ使う
+                    "/bound" => ("200 OK", if q == "apple" { "apple 100 yen from aomori".into() } else { format!("no items for {}", escape(&q)) }),
+                    "/template" => ("200 OK", format!("hello {}", q.replace("${913*977}", "892001"))),
+                    "/ping" => ("200 OK", if q.contains("&echo $((913*977))") { "pong 892001".into() } else { "pong".to_string() }),
+                    "/file" => ("200 OK", if q.ends_with("../etc/passwd") { "root:x:0:0:root:/root:/bin/sh".into() } else { "manual".to_string() }),
+                    "/go" | "/go-local" => {
+                        extra = format!("Location: {}\r\n", if path == "/go" || !q.contains("//") { &q } else { "/" });
+                        ("302 Found", String::new())
+                    }
+                    "/lang" => {
+                        extra = format!("X-Lang: {q}\r\n");
+                        ("200 OK", "ok".into())
+                    }
+                    // 負の数量だけ断る
+                    "/order" => {
+                        if sent_body.contains(r#""quantity":-"#) { ("400 Bad Request", "bad quantity".into()) } else { ("200 OK", "ordered".into()) }
+                    }
+                    "/double" => ("200 OK", format!("<p>{}</p>", String::from_utf8_lossy(&url_decode(escape(&q).as_bytes())))),
                     // 同時に送ると、どれも成功してしまう
                     "/coupon" => ("200 OK", "coupon applied".to_string()),
                     "/orders/5" => ("200 OK", "order 5 of alice: address tokyo phone 0312345678 total 5000".to_string()),
@@ -51,7 +97,7 @@ async fn start(received: Received) -> Origin {
                     "/norm" => ("200 OK", format!("<p>result for {}</p>", normalize(&escape(&q)))),
                     _ => ("404 Not Found", "not found".to_string()),
                 };
-                let res = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let res = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}", body.len());
                 let _ = conn.io.write_all(res.as_bytes()).await;
             });
         }
@@ -196,14 +242,100 @@ async fn symbols_and_fullwidth_find_unescaped_output() {
     let expected = vec![
         n("Query q（素）", N),
         n("Query q（全角）", I),
+        n("Query q（二重エンコード）", N),
+        n("Query q（冗長な UTF-8）", N),
         n("Cookie sid（素）", N),
         n("Cookie sid（全角）", N),
+        n("Cookie sid（URL エンコード）", N),
         n("Query q（素）", N),
         n("Query q（全角）", N),
+        n("Query q（二重エンコード）", N),
+        n("Query q（冗長な UTF-8）", N),
         n("Cookie sid（素）", N),
         n("Cookie sid（全角）", N),
+        n("Cookie sid（URL エンコード）", N),
     ];
     assert_eq!(summary(&rows), expected);
+
+    // エスケープの後でもう一度デコードするサーバは、二重エンコードだけ素の記号に戻る
+    let rows = f.run(vec![f.target(5, "GET", "/double?q=abc")], CheckKind::Encoding, false).await;
+    assert_eq!(rows.iter().filter(|r| r.finding == I).map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Query q（二重エンコード）"]);
+}
+
+#[tokio::test]
+async fn injection_flags_values_that_are_not_treated_as_data() {
+    let f = fixture().await;
+    let check = async |path: &str, probe: Probe| {
+        let mut rows = f.run(vec![f.target(1, "GET", path)], CheckKind::Injection { probes: vec![probe] }, false).await;
+        rows.retain(|r| r.label.starts_with("Query"));
+        assert_eq!(rows.len(), 1, "{path} {probe:?}");
+        rows.remove(0)
+    };
+    for (path, probe, expected) in [
+        ("/item?q=5", Probe::Sql, "5-0 は元と同じ応答"),
+        ("/find?q=apple", Probe::Sql, "2 つでは出ません"),
+        ("/silent?q=apple", Probe::Sql, "ap'||'ple では元と同じ応答"),
+        ("/template?q=bob", Probe::Expression, "テンプレート"),
+        ("/ping?q=host", Probe::Command, "OS コマンド"),
+        ("/file?q=manual.txt", Probe::Path, "/etc/passwd の内容"),
+        ("/go?q=/home", Probe::Redirect, "外部サイトへ転送"),
+        ("/lang?q=ja", Probe::Header, "X-Pxz-Check"),
+    ] {
+        let row = check(path, probe).await;
+        assert_eq!(row.finding, Finding::Interesting, "{path}: {}", row.detail);
+        assert!(row.detail.contains(expected), "{path}: {}", row.detail);
+        assert!(row.flow_id.is_some());
+    }
+    // 値をデータとして扱うサーバ・式をそのまま反射するサーバ・自サイトにだけ転送するサーバでは何も出さない
+    for (path, probe) in [
+        ("/bound?q=apple", Probe::Sql),
+        ("/bound?q=5", Probe::Sql),
+        ("/search?q=abc", Probe::Expression),
+        ("/search?q=abc", Probe::Command),
+        ("/bound?q=a.txt", Probe::Path),
+        ("/go-local?q=/home", Probe::Redirect),
+        ("/search?q=abc", Probe::Header),
+    ] {
+        let row = check(path, probe).await;
+        assert_eq!(row.finding, Finding::Normal, "{path} {probe:?}: {}", row.detail);
+    }
+
+    // 元の通信が失敗するなら、値を変えたものは送らない
+    let before = f.sent();
+    let rows = f.run(vec![f.target(1, "GET", "/none?q=1")], CheckKind::Injection { probes: Probe::ALL.to_vec() }, false).await;
+    assert_eq!(rows.iter().map(|r| r.finding).collect::<Vec<_>>(), [Finding::Unknown]);
+    assert_eq!(f.sent() - before, 1);
+}
+
+#[tokio::test]
+async fn tampering_changes_only_business_values_and_needs_permission() {
+    let f = fixture().await;
+    let mut order = f.target(1, "POST", "/order");
+    order.body = br#"{"item":"apple","quantity":1,"price":100}"#.to_vec();
+    order.head = format!("POST /order HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", order.body.len()).into_bytes();
+    let rows = f.run(vec![order.clone()], CheckKind::Tamper, false).await;
+    assert_eq!(rows.iter().map(|r| r.finding).collect::<Vec<_>>(), [Finding::Skipped]);
+    assert_eq!(f.sent(), 0);
+
+    let rows = f.run(vec![order], CheckKind::Tamper, true).await;
+    let list: Vec<_> = rows.iter().map(|r| (r.label.as_str(), r.finding)).collect();
+    use Finding::{Interesting as I, Normal as N};
+    let (q, p) = ("JSON quantity（金額・数量）", "JSON price（金額・数量）");
+    assert_eq!(list, [(q, N), (q, I), (q, I), (p, I), (p, I), (p, I)]);
+    assert!(rows[0].detail.starts_with("1 → -1: 400"), "{}", rows[0].detail);
+    // JSON の数値は数値のまま、1 か所だけを変える
+    let received = f.received.lock().unwrap().clone();
+    assert!(received.contains(&r#"{"item":"apple","quantity":1,"price":-1}"#.to_string()), "{received:?}");
+}
+
+#[tokio::test]
+async fn reaching_the_limit_is_reported() {
+    let f = fixture().await;
+    let targets = (0..active_check::MAX_REQUESTS as i64 / 50 + 1).map(|i| f.target(i, "GET", "/coupon")).collect();
+    let rows = f.run(targets, CheckKind::Race { count: 50 }, false).await;
+    assert_eq!(f.sent(), active_check::MAX_REQUESTS);
+    let last = rows.last().unwrap();
+    assert_eq!((last.label.as_str(), last.finding), ("上限", Finding::Skipped));
 }
 
 #[tokio::test]

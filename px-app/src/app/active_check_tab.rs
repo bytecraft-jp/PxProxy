@@ -1,4 +1,4 @@
-//! 能動チェックタブ: ログの通信をもとに少量のリクエストを送り、同時実行・連番 ID・隠しファイル・記号・全角の扱いを調べる。
+//! 能動チェックタブ: ログの通信をもとに少量のリクエストを送り、同時実行・連番 ID・隠しファイル・記号・別表記・入力値の解釈・値の改ざんを調べる。
 //! 設定と結果の表は保存しない（送った通信はログに「能動チェック」として残る）。
 
 use std::sync::mpsc::{Receiver, channel};
@@ -8,7 +8,7 @@ use egui::{Align, Layout, RichText};
 use egui_extras::{Column, TableBuilder};
 use px_proxy::Origin;
 use px_proxy::access_check::AccessTarget;
-use px_proxy::active_check::{self, CheckConfig, CheckKind, CheckRow, Finding, MAX_ID_RANGE, MAX_RACE};
+use px_proxy::active_check::{self, CheckConfig, CheckKind, CheckRow, Finding, MAX_ID_RANGE, MAX_RACE, Probe};
 use px_store::FlowSource;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -50,10 +50,12 @@ enum Mode {
     HiddenPaths,
     Symbols,
     Encoding,
+    Injection,
+    Tamper,
 }
 
 impl Mode {
-    const ALL: [Mode; 5] = [Mode::Race, Mode::SequentialId, Mode::HiddenPaths, Mode::Symbols, Mode::Encoding];
+    const ALL: [Mode; 7] = [Mode::Race, Mode::SequentialId, Mode::Tamper, Mode::HiddenPaths, Mode::Symbols, Mode::Encoding, Mode::Injection];
 
     fn label(self) -> &'static str {
         match self {
@@ -61,7 +63,9 @@ impl Mode {
             Mode::SequentialId => "連番 ID",
             Mode::HiddenPaths => "隠しファイル",
             Mode::Symbols => "記号",
-            Mode::Encoding => "全角の正規化",
+            Mode::Encoding => "別表記",
+            Mode::Injection => "入力値の解釈",
+            Mode::Tamper => "値の改ざん",
         }
     }
 
@@ -69,10 +73,12 @@ impl Mode {
     fn what(self) -> &'static str {
         match self {
             Mode::Race => "登録した通信ごとに、同じリクエストを「同時に送る数」だけ同時に送ります。クーポンの二重使用・ポイントの二重付与など、1 回だけのはずの処理が重複して成功しないかを見ます。",
-            Mode::SequentialId => "URL・パラメータの中の数値（ID）を前後にずらして送り、他人のデータが見えないかを見ます。2xx で元と違う内容が返ったら「要確認」にします。",
+            Mode::SequentialId => "URL の末尾に近い数値（ID）を前後にずらして送り、他人のデータが見えないかを見ます。2xx で元と違う内容が返ったら「要確認」にします。",
             Mode::HiddenPaths => "登録した通信のホストごとに、下の一覧のパスを GET します。公開してはいけないファイルや管理画面が無いかを見ます。ホストごとに 1 件登録すれば十分です。",
             Mode::Symbols => "各パラメータの値に記号を入れて送り、記号がそのまま応答に出ないか（エスケープ漏れ）、SQL などのエラーが出ないかを見ます。",
-            Mode::Encoding => "各パラメータに全角や別表記の記号を入れて送り、サーバー側で素の記号に戻って応答に出ないか（フィルタのすり抜け）を見ます。",
+            Mode::Encoding => "各パラメータに全角・二重エンコードなどの別表記の記号を入れて送り、サーバー側で素の記号に戻って応答に出ないか（フィルタのすり抜け）を見ます。",
+            Mode::Injection => "各パラメータに少数の決まった値を入れて送り、入力がデータではなく SQL・テンプレート・コマンド・パスなどとして処理されていないかを見ます。元のリクエストも 2 回送ります。",
+            Mode::Tamper => "金額・数量・権限・ID らしい名前のパラメータだけを、-1・0・true・前後の番号などに変えて送り、サーバーが受け付けないかを見ます。元のリクエストも 2 回送ります。",
         }
     }
 
@@ -82,7 +88,9 @@ impl Mode {
             Mode::SequentialId => "元の通信とは異なるデータにアクセスする可能性があります。閲覧権限や個人情報の扱いに注意してください。",
             Mode::HiddenPaths => "元の通信とは別の場所にもアクセスします。一覧は送信先の候補で、実際に見つかったファイルではありません。",
             Mode::Symbols => "元の入力内容が変わります。サーバー側のエラーやログへの記録が発生する場合があります。",
-            Mode::Encoding => "文字の全角・半角の扱いに関する項目です。表記の違いだけでは問題の有無を判断できません。",
+            Mode::Encoding => "文字の表記の扱いに関する項目です。表記の違いだけでは問題の有無を判断できません。",
+            Mode::Injection => "サーバー側のエラーや、WAF・監視の検知が発生する場合があります。更新系では、変えた値のデータが登録される可能性があります。",
+            Mode::Tamper => "受け付けられると、実際の注文・金額・権限が変わる可能性があります。元に戻せる環境・アカウントで実行してください。",
         }
     }
 }
@@ -99,7 +107,7 @@ fn finding_help(f: Finding) -> &'static str {
         Finding::Interesting => "人が内容を確認すべき兆候があります。問題が確定したわけではありません",
         Finding::Normal => "このチェックでは兆候が見つかりませんでした。安全が確認できたという意味ではありません",
         Finding::Unknown => "元の通信が 2xx でない・通信エラー・調べるパラメータが無い、などで判定できませんでした",
-        Finding::Skipped => "更新系・ログアウト・削除などのため、安全のため送っていません",
+        Finding::Skipped => "更新系・ログアウト・削除などのため、または送信の上限に達したため、送っていません",
     }
 }
 
@@ -110,6 +118,7 @@ pub(super) struct ActiveCheckState {
     race_count: usize,
     id_range: i64,
     paths: String,
+    probes: Vec<Probe>,
     allow_updates: bool,
     interval_ms: u64,
     results: Vec<CheckRow>,
@@ -133,6 +142,7 @@ impl Default for ActiveCheckState {
             race_count: 5,
             id_range: 3,
             paths: DEFAULT_PATHS.into(),
+            probes: Probe::ALL.to_vec(),
             allow_updates: false,
             interval_ms: 300,
             results: Vec::new(),
@@ -254,19 +264,21 @@ impl ActiveCheckState {
             Mode::HiddenPaths => CheckKind::HiddenPaths { paths: self.path_list() },
             Mode::Symbols => CheckKind::Symbols,
             Mode::Encoding => CheckKind::Encoding,
+            Mode::Injection => CheckKind::Injection { probes: self.probes.clone() },
+            Mode::Tamper => CheckKind::Tamper,
         };
         CheckConfig { kind, allow_updates: self.allow_updates, interval_ms: self.interval_ms }
     }
 
-    /// 送る通信のおおよその数（上限の目安として表示する）
-    fn estimate(&self) -> usize {
+    /// 送る通信のおおよその数。パラメータの数で変わるものは None
+    fn estimate(&self) -> Option<usize> {
         let n = self.targets.len();
-        match self.mode {
+        Some(match self.mode {
             Mode::Race => n * self.race_count,
             Mode::SequentialId => n * (1 + 2 * self.id_range as usize),
             Mode::HiddenPaths => self.path_list().len(),
-            Mode::Symbols | Mode::Encoding => n,
-        }
+            Mode::Symbols | Mode::Encoding | Mode::Injection | Mode::Tamper => return None,
+        })
     }
 }
 
@@ -411,7 +423,18 @@ impl PxApp {
                             check.paths = DEFAULT_PATHS.into();
                         }
                     }
-                    Mode::Symbols | Mode::Encoding => {}
+                    Mode::Injection => {
+                        for probe in Probe::ALL {
+                            let mut on = check.probes.contains(&probe);
+                            if ui.checkbox(&mut on, probe.label()).on_hover_text(probe.help()).changed() {
+                                check.probes.retain(|p| *p != probe);
+                                if on {
+                                    check.probes.push(probe);
+                                }
+                            }
+                        }
+                    }
+                    Mode::Symbols | Mode::Encoding | Mode::Tamper => {}
                 }
             });
             ui.colored_label(yellow(ui), check.mode.help());
@@ -439,7 +462,11 @@ impl PxApp {
             ui.small("更新系（POST など）の通信は送りません。それでもデータが変わらない保証はありません。");
         }
         let empty_paths = check.mode == Mode::HiddenPaths && check.path_list().is_empty();
+        let empty_probes = check.mode == Mode::Injection && check.probes.is_empty();
         if !running {
+            if empty_probes {
+                ui.colored_label(RED, "・② で調べる項目を選んでください");
+            }
             if check.targets.is_empty() {
                 ui.colored_label(RED, "・① で調べる通信を登録してください");
             }
@@ -457,7 +484,7 @@ impl PxApp {
             if running {
                 ui.label("実行中です。止めるときは画面上の「■ 中止」を押してください。");
             } else {
-                let ready = has_scope && !check.targets.is_empty() && !empty_paths;
+                let ready = has_scope && !check.targets.is_empty() && !empty_paths && !empty_probes;
                 if ui.add_enabled(ready, egui::Button::new("送信内容を確認…")).on_hover_text("確認の画面を出します。まだ送信しません").clicked() {
                     check.confirm_send = true;
                 }
@@ -465,7 +492,11 @@ impl PxApp {
                     check.confirm_send = false;
                 }
                 if ready {
-                    ui.label(format!("送信の目安  約 {} 回（上限 {} 回）", check.estimate().min(active_check::MAX_REQUESTS), active_check::MAX_REQUESTS));
+                    let limit = active_check::MAX_REQUESTS;
+                    ui.label(match check.estimate() {
+                        Some(n) => format!("送信の目安  約 {} 回（上限 {limit} 回）", n.min(limit)),
+                        None => format!("送信の回数はパラメータの数で変わります（上限 {limit} 回）"),
+                    });
                 }
             }
         });

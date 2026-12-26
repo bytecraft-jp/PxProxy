@@ -4,7 +4,12 @@
 //! - レース（同時実行制御）: 同じリクエストを少数だけ同時に送り、応答が割れるかを見る。
 //! - 連番 ID（IDOR）: URL・パラメータの数値を少しずらし、他人の資源が見えるかを見る。
 //! - 隠しファイル: 固定のチェックリストにあるパスだけを GET する。
-//! - 記号 / エンコード: 各パラメータに少数の記号・別表記を入れ、反射やフィルタのすり抜けを見る。
+//! - 記号 / 別表記: 各パラメータに少数の記号・別表記を入れ、反射やフィルタのすり抜けを見る。
+//! - 入力値の解釈: SQL・テンプレート・コマンド・パスなどとして処理されていないかを、固定の少数の値で見る。
+//! - 値の改ざん: 金額・数量・権限・ID らしい値を変えて、受け付けられるかを見る。
+
+mod inject;
+mod points;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -17,10 +22,12 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 
 use crate::access_check::{AccessTarget, skip_reason};
-use crate::request_edit::replace_parameter;
 use crate::response_analysis::{decoded_body, find_reflection, full_text, similarity};
 use crate::settings::CompiledSettings;
 use crate::{Origin, OutgoingRequest, ProxyContext};
+
+pub use inject::Probe;
+use points::{Location, Point, Value, points};
 
 /// 1 回のチェックで送る最大の通信数（暴発を防ぐ安全弁）
 pub const MAX_REQUESTS: usize = 2000;
@@ -46,6 +53,10 @@ pub enum CheckKind {
     Symbols,
     /// 各パラメータに別表記を入れてフィルタのすり抜けを見る
     Encoding,
+    /// 各パラメータの値が、SQL・テンプレートなどとして処理されていないかを見る
+    Injection { probes: Vec<Probe> },
+    /// 金額・権限・ID らしい値を変えて送る
+    Tamper,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,10 +179,16 @@ async fn dispatch(ctx: &Arc<ProxyContext>, targets: Vec<AccessTarget>, config: &
                     CheckKind::SequentialId { range } => sequential_id(ctx, t, *range, interval, &mut sent, on_row).await,
                     CheckKind::Symbols => char_probe(ctx, t, false, interval, &mut sent, on_row).await,
                     CheckKind::Encoding => char_probe(ctx, t, true, interval, &mut sent, on_row).await,
+                    CheckKind::Injection { probes } => inject::injection(ctx, t, probes, interval, &mut sent, on_row).await,
+                    CheckKind::Tamper => inject::tamper(ctx, t, interval, &mut sent, on_row).await,
                     _ => {}
                 }
             }
         }
+    }
+    if sent >= MAX_REQUESTS {
+        let detail = format!("送信の上限（{MAX_REQUESTS} 件）に達しました。残りは調べていません。通信を分けて実行してください");
+        on_row(CheckRow { source_flow: 0, label: "上限".into(), url: String::new(), flow_id: None, status: None, finding: Finding::Skipped, detail });
     }
 }
 
@@ -385,174 +402,119 @@ fn judge_path(sent: &Sent) -> (Finding, String) {
     }
 }
 
-// ---- 記号 / エンコード ------------------------------------------------------
+// ---- パラメータ -------------------------------------------------------------
+
+/// 調べるパラメータ。無いとき・多すぎて一部を省いたときは、その旨を結果に出す。
+fn checked_points(t: &AccessTarget, on_row: &impl Fn(CheckRow), wanted: impl Fn(&Point) -> bool) -> Vec<Point> {
+    let mut list = points(&t.head, &t.body);
+    list.retain(wanted);
+    if list.is_empty() {
+        on_row(row(t, "パラメータ".into(), Finding::Unknown, "調べるパラメータがありません".into(), None));
+    }
+    if list.len() > MAX_PARAMS {
+        let names: Vec<_> = list[MAX_PARAMS..].iter().map(|p| p.name.as_str()).collect();
+        let note = format!("パラメータが多いため、{} 個は調べていません: {}", names.len(), names.join(", "));
+        on_row(row(t, "パラメータ".into(), Finding::Unknown, note, None));
+        list.truncate(MAX_PARAMS);
+    }
+    list
+}
+
+async fn send_point(ctx: &ProxyContext, t: &AccessTarget, point: &Point, value: Value<'_>, interval: Duration) -> Sent {
+    let (head, body) = point.replace(&t.head, &t.body, value);
+    ctx.send_check(OutgoingRequest { origin: t.origin.clone(), head, body, fix_content_length: true }, interval).await
+}
+
+fn point_row(t: &AccessTarget, point: &Point, how: &str, finding: Finding, detail: String, sent: &Sent) -> CheckRow {
+    let how = if how.is_empty() { String::new() } else { format!("（{how}）") };
+    row(t, format!("{} {}{how}", point.location.label(), point.name), finding, detail, Some(sent))
+}
+
+/// 処理が途中で失敗したときに出る文言。
+const ERROR_WORDS: [&str; 16] = [
+    "sql syntax", "error in your sql", "syntax error at or near", "unclosed quotation mark", "quoted string not properly terminated",
+    "unrecognized token", "sqlstate", "sqlite_error", "sqlite error", "ora-0", "psql:", "unterminated", "stack trace", "traceback", "exception", "warning:",
+];
+
+/// 基準の応答に無い、エラーらしい文言。
+fn new_error(flow: &NewFlow, base: Option<&NewFlow>) -> Option<&'static str> {
+    let lower = |f: &NewFlow| full_text(f, &decoded_body(f)).to_lowercase();
+    let (text, base) = (lower(flow), base.map(lower).unwrap_or_default());
+    ERROR_WORDS.into_iter().find(|w| text.contains(w) && !base.contains(w))
+}
+
+// ---- 記号 / 別表記 ----------------------------------------------------------
 
 /// 調べる記号。反射すると危ないもの。
 const SYMBOL_MARKER: &str = "pxz9'\"<>";
-/// エンコードで調べる印（`<` を含む）。
+/// 別表記で調べる印（`<` を含む）。
 const ENCODE_RAW: &str = "<pxz9>";
 
 async fn char_probe(ctx: &ProxyContext, t: &AccessTarget, encoding: bool, interval: Duration, sent: &mut usize, on_row: &impl Fn(CheckRow)) {
-    let base = ctx.send_check(request_from(t, &t.target, &t.body), interval).await;
-    *sent += 1;
-    let base_body = body_of(&base);
-    let head = String::from_utf8_lossy(&t.head).into_owned();
-    let params = parameters(&head, &t.body);
-    if params.is_empty() {
-        on_row(row(t, "記号 / エンコード".into(), Finding::Unknown, "調べるパラメータがありません".into(), None));
+    let list = checked_points(t, on_row, |p| !p.is_bool());
+    if list.is_empty() {
         return;
     }
-    for (loc, name) in params {
-        if *sent >= MAX_REQUESTS {
-            break;
-        }
-        let variants: Vec<(String, String)> = if encoding {
-            encodings(ENCODE_RAW)
-        } else {
-            vec![("記号".into(), SYMBOL_MARKER.into())]
-        };
+    let base = ctx.send_check(request_from(t, &t.target, &t.body), interval).await;
+    *sent += 1;
+    let base = base.as_ref().ok().map(|(f, _)| f).filter(|f| f.error.is_none());
+    for point in &list {
+        let variants = if encoding { encodings(point.location) } else { vec![("", Value::Text(SYMBOL_MARKER))] };
         for (how, value) in variants {
             if *sent >= MAX_REQUESTS {
-                break;
+                return;
             }
-            // 戻り値は Body を変えたかだけなので、Head と Body の両方を比べて、変わらなければ送らない
-            let mut body2 = t.body.clone();
-            let mut text = String::from_utf8_lossy(&t.head).into_owned();
-            replace_parameter(&mut text, &mut body2, &name, &value, |_| false);
-            let head2 = text.into_bytes();
-            if head2 == t.head && body2 == t.body {
-                continue;
-            }
-            let sent_result = ctx.send_check(OutgoingRequest { origin: t.origin.clone(), head: head2, body: body2, fix_content_length: true }, interval).await;
+            let sent_result = send_point(ctx, t, point, value, interval).await;
             *sent += 1;
-            let (finding, note) = if encoding {
-                judge_encoding(&sent_result, &how, base_body.as_deref())
-            } else {
-                judge_symbol(&sent_result, base_body.as_deref())
-            };
-            on_row(CheckRow {
-                source_flow: t.flow_id,
-                label: format!("{} {name}{}", loc, if encoding { format!("（{how}）") } else { String::new() }),
-                url: format!("{}{}", t.origin, t.target),
-                flow_id: sent_result.as_ref().ok().and_then(|(_, id)| *id),
-                status: sent_result.as_ref().ok().and_then(|(f, _)| f.status),
-                finding,
-                detail: note,
-            });
+            let (finding, note) = if encoding { judge_encoding(&sent_result, how) } else { judge_symbol(&sent_result, base) };
+            on_row(point_row(t, point, how, finding, note, &sent_result));
         }
     }
 }
 
-fn judge_symbol(sent: &Sent, base_body: Option<&str>) -> (Finding, String) {
+fn judge_symbol(sent: &Sent, base: Option<&NewFlow>) -> (Finding, String) {
     let Ok((flow, _)) = sent else { return (Finding::Unknown, "通信エラー".into()) };
     if let Some(e) = &flow.error {
         return (Finding::Unknown, e.clone());
     }
-    let body = decoded_body(flow);
-    if let Some((reflection, _)) = find_reflection(&body, SYMBOL_MARKER)
+    if let Some((reflection, _)) = find_reflection(&decoded_body(flow), SYMBOL_MARKER)
         && !reflection.raw.is_empty()
     {
         return (Finding::Interesting, format!("記号 {} がそのまま反射しました（エスケープ漏れの候補）", reflection.raw));
     }
-    // 基準に無いエラーらしい文字列
-    let errors = ["sql syntax", "you have an error in your sql", "unterminated", "stack trace", "traceback", "exception", "warning:"];
-    let text = full_text(flow, &body).to_lowercase();
-    let base = base_body.unwrap_or("").to_lowercase();
-    if let Some(word) = errors.iter().find(|w| text.contains(**w) && !base.contains(**w)) {
+    if let Some(word) = new_error(flow, base) {
         return (Finding::Interesting, format!("記号を入れると「{word}」が現れました（エラー誘発の候補）"));
     }
     (Finding::Normal, "そのままの反射・新しいエラーはありません".into())
 }
 
-fn judge_encoding(sent: &Sent, how: &str, _base: Option<&str>) -> (Finding, String) {
+fn judge_encoding(sent: &Sent, how: &str) -> (Finding, String) {
     let Ok((flow, _)) = sent else { return (Finding::Unknown, "通信エラー".into()) };
     if let Some(e) = &flow.error {
         return (Finding::Unknown, e.clone());
     }
-    let body = decoded_body(flow);
-    if let Some((reflection, _)) = find_reflection(&body, ENCODE_RAW)
+    if let Some((reflection, _)) = find_reflection(&decoded_body(flow), ENCODE_RAW)
         && reflection.raw.contains('<')
     {
-        let note = if how == "素" { "記号 < がそのまま反射しました（エスケープ漏れの候補）".to_string() } else { format!("{how} で入れた記号が、応答では素の < に戻って現れました（文字の正規化によるフィルタすり抜けの候補）") };
+        let note = if how == "素" { "記号 < がそのまま反射しました（エスケープ漏れの候補）".to_string() } else { format!("{how}で入れた記号が、応答では素の < に戻って現れました（フィルタのすり抜けの候補）") };
         return (Finding::Interesting, note);
     }
     (Finding::Normal, format!("{how}: 素の記号としては反射しません"))
 }
 
-/// `value` の別表記。Query・Cookie・form の値は送るときに URL エンコードされるので、
-/// 事前にエンコードした表記（二重エンコード等）は届かない。届く表記だけを使う:
-/// 素の記号と、サーバが半角に正規化すると素の記号に戻る全角の記号。
-fn encodings(value: &str) -> Vec<(String, String)> {
-    let fullwidth: String = value
-        .chars()
-        .map(|c| match c {
-            '<' => '＜',
-            '>' => '＞',
-            other => other,
-        })
-        .collect();
-    vec![("素".into(), value.into()), ("全角".into(), fullwidth)]
-}
-
-// ---- パラメータの列挙 -------------------------------------------------------
-
-/// 調べるパラメータ (場所, 名前)。`name` は `replace_parameter` に渡せる形。
-fn parameters(head: &str, body: &[u8]) -> Vec<(&'static str, String)> {
-    let mut out: Vec<(&'static str, String)> = Vec::new();
-    let mut seen: BTreeSet<(&'static str, String)> = BTreeSet::new();
-    let mut push = |loc: &'static str, name: &str| {
-        let name = name.trim();
-        if !name.is_empty() && seen.insert((loc, name.to_string())) && out.len() < MAX_PARAMS {
-            out.push((loc, name.to_string()));
-        }
-    };
-    // Query
-    if let Some(line) = head.lines().next()
-        && let Some(q) = line.split_whitespace().nth(1).and_then(|t| t.split_once('?')).map(|(_, q)| q)
-    {
-        for pair in q.split('&').filter(|p| !p.is_empty()) {
-            push("Query", pair.split('=').next().unwrap_or(""));
-        }
-    }
-    // Cookie
-    if let Some(cookie) = px_store::header_value(head, "cookie") {
-        for c in cookie.split(';') {
-            if let Some((n, _)) = c.trim().split_once('=') {
-                push("Cookie", n);
-            }
-        }
-    }
-    let ct = px_store::header_value(head, "content-type").unwrap_or_default().to_ascii_lowercase();
-    if ct.contains("x-www-form-urlencoded")
-        && let Ok(text) = std::str::from_utf8(body)
-    {
-        for pair in text.split('&').filter(|p| !p.is_empty()) {
-            push("form", pair.split('=').next().unwrap_or(""));
-        }
-    }
-    if ct.contains("json")
-        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
-    {
-        collect_json_keys(&value, &mut |k| push("JSON", k));
+/// `ENCODE_RAW` の別表記。サーバがフィルタやエスケープの後でもう一度デコード・正規化すると、素の記号に戻る。
+/// 値はサーバの最初のデコードの後に残る形で考える（Query の「URL エンコード」は、線の上では二重エンコード）。
+fn encodings(location: Location) -> Vec<(&'static str, Value<'static>)> {
+    let mut out = vec![
+        ("素", Value::Text(ENCODE_RAW)),
+        ("全角", Value::Text("＜pxz9＞")),
+        (if matches!(location, Location::Query | Location::Form) { "二重エンコード" } else { "URL エンコード" }, Value::Text("%3Cpxz9%3E")),
+    ];
+    if matches!(location, Location::Query | Location::Form) {
+        // UTF-8 として不正な 2 バイトの `<` `>`。古いデコーダは素の記号に戻す
+        out.push(("冗長な UTF-8", Value::Raw("%C0%BCpxz9%C0%BE")));
     }
     out
-}
-
-/// JSON の文字列・数値の葉のキー名を集める（入れ子のキー名も）。
-fn collect_json_keys(value: &serde_json::Value, push: &mut impl FnMut(&str)) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                if matches!(v, serde_json::Value::String(_) | serde_json::Value::Number(_)) {
-                    push(k);
-                } else {
-                    collect_json_keys(v, push);
-                }
-            }
-        }
-        serde_json::Value::Array(arr) => arr.iter().for_each(|v| collect_json_keys(v, push)),
-        _ => {}
-    }
 }
 
 /// `target`・`body` を差し替えた、元の通信と同じ宛先・ヘッダのリクエスト。
